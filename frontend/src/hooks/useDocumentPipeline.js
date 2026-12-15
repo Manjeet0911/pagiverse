@@ -1,6 +1,11 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 
-const API_BASE_URL = '/api';
+const rawApiUrl = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const API_BASE_URL = rawApiUrl
+  ? rawApiUrl.endsWith('/api')
+    ? rawApiUrl
+    : `${rawApiUrl}/api`
+  : '/api';
 
 const INITIAL_PROGRESS = {
   step: 'extract',
