@@ -13,8 +13,26 @@ import {
   formatSectionAsMarkdown,
 } from './analytics.js';
 import { SAMPLE_STUDY_KITS } from '../data/sampleStudyKits.js';
+import { resolveApiBaseUrl } from '../hooks/useDocumentPipeline.js';
 
 const sampleAnalytics = SAMPLE_STUDY_KITS[0].analytics;
+
+test('resolveApiBaseUrl supports same-origin /api and configured VITE_API_URL origins', () => {
+  assert.equal(resolveApiBaseUrl(''), '/api');
+  assert.equal(resolveApiBaseUrl(undefined), '/api');
+  assert.equal(
+    resolveApiBaseUrl('https://pagiverse-1.onrender.com'),
+    'https://pagiverse-1.onrender.com/api',
+  );
+  assert.equal(
+    resolveApiBaseUrl('https://pagiverse-1.onrender.com/'),
+    'https://pagiverse-1.onrender.com/api',
+  );
+  assert.equal(
+    resolveApiBaseUrl('https://pagiverse-1.onrender.com/api/'),
+    'https://pagiverse-1.onrender.com/api',
+  );
+});
 
 test('layoutMindMapTree computes deterministic non-overlapping coordinates and honors collapsed branches', () => {
   const expanded = layoutMindMapTree(sampleAnalytics.mind_map);

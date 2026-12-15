@@ -1,15 +1,60 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { extractText } from 'unpdf';
 import {
+  classifyGeminiError,
+  computeBackoffDelayMs,
   deduplicateGlossary,
   deduplicatePracticeQuestions,
   mergeMindMaps,
   resolveApiKeys,
+  resolveModelChain,
+  sanitizeErrorMessage,
   type AnalyticsPayload,
   type ExtractedPage,
 } from './pipeline.ts';
 
 const MAX_INLINE_PDF_BYTES = 20 * 1024 * 1024; // 20 MB limit for inlineData PDFs
+const DEFAULT_MAX_ATTEMPTS_PER_MODEL = 3;
+const DEFAULT_FAILOVER_BUDGET_MS = 45_000;
+
+let rotatorCursor = 0;
+
+export class FailoverExhaustedError extends Error {
+  readonly exhaustedFailover = true;
+  readonly statusCode?: number;
+
+  constructor(message: string, statusCode?: number) {
+    super(sanitizeErrorMessage(message));
+    this.name = 'FailoverExhaustedError';
+    this.statusCode = statusCode;
+  }
+}
+
+export interface GeminiCallOptions {
+  label?: string;
+  onStatus?: (stage: string) => void;
+}
+
+export interface KeyAndModelFailoverOptions extends GeminiCallOptions {
+  keys?: string[];
+  models?: string[];
+  maxAttemptsPerModel?: number;
+  totalBudgetMs?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  maxJitterMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  rng?: () => number;
+  createClient?: (apiKey: string) => GoogleGenAI;
+}
+
+export interface FailoverAttemptMeta {
+  keyIndex: number;
+  modelIndex: number;
+  attempt: number;
+  model: string;
+}
 
 const SYSTEM_INSTRUCTION = `
 You are an expert multi-disciplinary university professor and native bilingual scholar. Your job is to strictly analyze the entire provided document chunk or PDF at once and extract comprehensive, high-density academic data.
@@ -202,55 +247,212 @@ function normalizePayload(rawText: string): AnalyticsPayload {
   };
 }
 
-async function runWithKeyFailover(
-  runner: (ai: GoogleGenAI) => Promise<string | undefined>,
+function defaultCreateClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Executes a Gemini generation call across rotated API keys and the configured
+ * primary -> fallback model chain with exponential backoff + random jitter on
+ * transient 503 UNAVAILABLE and 429 RESOURCE_EXHAUSTED spikes.
+ */
+export async function runWithKeyAndModelFailover(
+  runner: (ai: GoogleGenAI, model: string, meta: FailoverAttemptMeta) => Promise<string | undefined>,
+  options: KeyAndModelFailoverOptions = {},
 ): Promise<AnalyticsPayload> {
-  const activeKeys = resolveApiKeys(process.env);
+  const activeKeys = options.keys ?? resolveApiKeys(process.env);
   if (activeKeys.length === 0) {
     throw new Error(
       'No Gemini API key is configured on the server. Please verify your GEMINI_API_KEY secret in Settings > Secrets.',
     );
   }
 
-  let lastError: Error | null = null;
+  const activeModels = options.models ?? resolveModelChain(process.env);
+  if (activeModels.length === 0) {
+    throw new Error('No Gemini model is configured on the server.');
+  }
 
-  for (let idx = 0; idx < activeKeys.length; idx++) {
-    const apiKey = activeKeys[idx];
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
+  const maxAttemptsPerModel = Math.max(1, options.maxAttemptsPerModel ?? DEFAULT_MAX_ATTEMPTS_PER_MODEL);
+  const totalBudgetMs = Math.max(1000, options.totalBudgetMs ?? DEFAULT_FAILOVER_BUDGET_MS);
+  const sleep = options.sleep ?? defaultSleep;
+  const now = options.now ?? Date.now;
+  const rng = options.rng ?? Math.random;
+  const createClient = options.createClient ?? defaultCreateClient;
+  const labelPrefix = options.label ? ` [${options.label}]` : '';
 
-      const responseText = await runner(ai);
-      if (!responseText || !responseText.trim()) {
-        throw new Error('Gemini returned an empty response payload.');
+  const startTime = now();
+  const deadKeyIndexes = new Set<number>();
+  let lastErrorMessage = 'All configured Gemini API keys failed to generate insights.';
+  let lastStatusCode: number | undefined;
+
+  for (let modelIndex = 0; modelIndex < activeModels.length; modelIndex++) {
+    const model = activeModels[modelIndex];
+
+    if (modelIndex > 0) {
+      const remainingBeforeFallback = totalBudgetMs - (now() - startTime);
+      if (remainingBeforeFallback <= 0) {
+        console.warn(
+          `[API Rotator]${labelPrefix} Retry budget exhausted before fallback model "${model}".`,
+        );
+        break;
       }
-      return normalizePayload(responseText);
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-      console.error(`[API Rotator] Key #${idx + 1} failed:`, lastError.message);
-      if (idx < activeKeys.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+      console.warn(
+        `[API Rotator]${labelPrefix} Primary model "${activeModels[modelIndex - 1]}" failed repeatedly; falling back to "${model}".`,
+      );
+      options.onStatus?.(
+        `High demand on primary AI model — switching to backup model (${model})...`,
+      );
+    }
+
+    let skipToFallbackModel = false;
+
+    for (let round = 0; round < maxAttemptsPerModel; round++) {
+      if (now() - startTime >= totalBudgetMs) {
+        console.warn(
+          `[API Rotator]${labelPrefix} Time budget (${totalBudgetMs}ms) reached on model "${model}".`,
+        );
+        break;
+      }
+
+      const startKeyIdx = rotatorCursor % activeKeys.length;
+      const orderedKeyIndices: number[] = [];
+      for (let offset = 0; offset < activeKeys.length; offset++) {
+        const idx = (startKeyIdx + offset) % activeKeys.length;
+        if (!deadKeyIndexes.has(idx)) {
+          orderedKeyIndices.push(idx);
+        }
+      }
+
+      if (orderedKeyIndices.length === 0) {
+        throw new FailoverExhaustedError(
+          'All configured Gemini API keys were rejected (API key invalid or permission denied). Please check your GEMINI_API_KEY configuration.',
+          403,
+        );
+      }
+
+      let roundSawTransient = false;
+
+      for (let pos = 0; pos < orderedKeyIndices.length; pos++) {
+        const keyIndex = orderedKeyIndices[pos];
+        const apiKey = activeKeys[keyIndex];
+
+        try {
+          const ai = createClient(apiKey);
+          const responseText = await runner(ai, model, {
+            keyIndex,
+            modelIndex,
+            attempt: round + 1,
+            model,
+          });
+          if (!responseText || !responseText.trim()) {
+            throw new Error('Gemini returned an empty response payload.');
+          }
+
+          rotatorCursor = (keyIndex + 1) % activeKeys.length;
+          return normalizePayload(responseText);
+        } catch (err) {
+          const classified = classifyGeminiError(err);
+          lastErrorMessage = classified.summary;
+          lastStatusCode = classified.code;
+
+          console.warn(
+            `[API Rotator]${labelPrefix} model=${model} Key #${keyIndex + 1}/${activeKeys.length} attempt=${round + 1}/${maxAttemptsPerModel} failed — ${classified.summary}`,
+          );
+
+          // Advance cursor so subsequent attempts / concurrent chunks don't stick on a failing key
+          rotatorCursor = (keyIndex + 1) % activeKeys.length;
+
+          if (classified.isAuthError) {
+            deadKeyIndexes.add(keyIndex);
+            continue;
+          }
+
+          if (classified.isNonRetryable) {
+            throw new FailoverExhaustedError(classified.summary, classified.code);
+          }
+
+          if (classified.isModelNotFound) {
+            skipToFallbackModel = true;
+            break;
+          }
+
+          if (classified.isTransient) {
+            roundSawTransient = true;
+            const hasMoreKeysInRound = pos < orderedKeyIndices.length - 1;
+            if (hasMoreKeysInRound) {
+              // Brief jittered pause before rotating to the next key on transient spikes
+              const keySwitchDelay = Math.round(150 + Math.max(0, Math.min(1, rng())) * 200);
+              const remainingMs = totalBudgetMs - (now() - startTime);
+              if (remainingMs > keySwitchDelay + 100) {
+                await sleep(keySwitchDelay);
+              }
+            }
+          }
+        }
+      }
+
+      if (skipToFallbackModel) {
+        break;
+      }
+
+      const hasMoreRounds = round < maxAttemptsPerModel - 1;
+      if (hasMoreRounds) {
+        const remainingMs = totalBudgetMs - (now() - startTime);
+        if (remainingMs <= 250) {
+          break;
+        }
+
+        const rawDelayMs = computeBackoffDelayMs(round, {
+          baseDelayMs: options.baseDelayMs ?? 1500,
+          maxDelayMs: options.maxDelayMs ?? 12_000,
+          maxJitterMs: options.maxJitterMs ?? 400,
+          rng,
+        });
+        const boundedDelayMs = Math.min(rawDelayMs, Math.max(0, remainingMs - 100));
+
+        if (boundedDelayMs > 0) {
+          console.warn(
+            `[API Rotator]${labelPrefix} model=${model} backing off ${boundedDelayMs}ms before attempt ${round + 2}/${maxAttemptsPerModel}.`,
+          );
+          if (roundSawTransient) {
+            options.onStatus?.(
+              `Gemini AI temporarily busy — retrying (${round + 2}/${maxAttemptsPerModel})...`,
+            );
+          }
+          await sleep(boundedDelayMs);
+        }
       }
     }
   }
 
-  throw lastError ?? new Error('All configured Gemini API keys failed to generate insights.');
+  throw new FailoverExhaustedError(
+    `Gemini AI could not complete analysis after key rotation and model fallback (${lastErrorMessage}).`,
+    lastStatusCode,
+  );
 }
 
-export async function generateInsightsFromAI(chunkText: string): Promise<AnalyticsPayload> {
+export async function generateInsightsFromAI(
+  chunkText: string,
+  options?: GeminiCallOptions,
+): Promise<AnalyticsPayload> {
   if (!chunkText.trim()) {
     throw new Error('Cannot analyze an empty document chunk.');
   }
 
-  return runWithKeyFailover(async (ai) => {
+  return runWithKeyAndModelFailover(async (ai, model) => {
     const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model,
       contents: `Completely process this textbook data chunk and populate the comprehensive structured schema including practice_questions, mind_map, and glossary:\n\n${chunkText}`,
       config: {
         systemInstruction: SYSTEM_INSTRUCTION,
@@ -259,10 +461,13 @@ export async function generateInsightsFromAI(chunkText: string): Promise<Analyti
       },
     });
     return response.text;
-  });
+  }, options);
 }
 
-export async function analyzePdfMultimodalWithAI(pdfBuffer: Buffer): Promise<AnalyticsPayload> {
+export async function analyzePdfMultimodalWithAI(
+  pdfBuffer: Buffer,
+  options?: GeminiCallOptions,
+): Promise<AnalyticsPayload> {
   if (!pdfBuffer || pdfBuffer.length === 0) {
     throw new Error('Cannot analyze an empty PDF buffer.');
   }
@@ -274,9 +479,9 @@ export async function analyzePdfMultimodalWithAI(pdfBuffer: Buffer): Promise<Ana
 
   const base64Pdf = pdfBuffer.toString('base64');
 
-  return runWithKeyFailover(async (ai) => {
+  return runWithKeyAndModelFailover(async (ai, model) => {
     const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model,
       contents: {
         parts: [
           {
@@ -297,5 +502,5 @@ export async function analyzePdfMultimodalWithAI(pdfBuffer: Buffer): Promise<Ana
       },
     });
     return response.text;
-  });
+  }, options);
 }

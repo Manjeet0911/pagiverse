@@ -645,6 +645,258 @@ export function resolveApiKeys(env: Record<string, string | undefined>): string[
   return activeKeys;
 }
 
+export const DEFAULT_PRIMARY_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+/**
+ * Resolves the ordered, deduplicated Gemini model chain from environment variables
+ * (`GEMINI_MODEL` -> `GEMINI_FALLBACK_MODEL`) with safe defaults.
+ */
+export function resolveModelChain(env: Record<string, string | undefined>): string[] {
+  const primary = env.GEMINI_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
+  const rawFallback = env.GEMINI_FALLBACK_MODEL;
+  const fallback =
+    rawFallback === undefined
+      ? DEFAULT_FALLBACK_MODEL
+      : rawFallback.trim();
+
+  const chain: string[] = [];
+  if (primary) chain.push(primary);
+  if (fallback && !chain.includes(fallback)) {
+    chain.push(fallback);
+  }
+  return chain;
+}
+
+export interface ClassifiedGeminiError {
+  code?: number;
+  status?: string;
+  isTransient: boolean;
+  isRateLimit: boolean;
+  isUnavailable: boolean;
+  isAuthError: boolean;
+  isModelNotFound: boolean;
+  isNonRetryable: boolean;
+  summary: string;
+}
+
+/**
+ * Strips any potential API key patterns or query tokens from error text before logging.
+ */
+export function sanitizeErrorMessage(raw: string): string {
+  return String(raw || '')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Classifies Gemini SDK / HTTP errors to distinguish transient 503 UNAVAILABLE &
+ * 429 RESOURCE_EXHAUSTED spikes from permanent auth or payload errors.
+ */
+export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
+  const errObj = (err && typeof err === 'object' ? err : {}) as Record<string, unknown>;
+  const nestedErr =
+    errObj.error && typeof errObj.error === 'object'
+      ? (errObj.error as Record<string, unknown>)
+      : undefined;
+
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof errObj.message === 'string'
+        ? errObj.message
+        : String(err ?? 'Unknown error');
+
+  const sanitized = sanitizeErrorMessage(rawMessage);
+
+  // Extract numeric HTTP status code from Error properties or embedded JSON
+  let code: number | undefined;
+  const numericCandidates = [
+    errObj.status,
+    errObj.statusCode,
+    errObj.code,
+    nestedErr?.code,
+  ];
+  for (const cand of numericCandidates) {
+    if (typeof cand === 'number' && Number.isFinite(cand)) {
+      code = cand;
+      break;
+    }
+    if (typeof cand === 'string' && /^\d{3}$/.test(cand.trim())) {
+      code = Number(cand.trim());
+      break;
+    }
+  }
+  if (code === undefined) {
+    const codeMatch = sanitized.match(/"code"\s*:\s*(\d{3})|\bHTTP\s+(\d{3})\b|\bstatus[:\s]+(\d{3})\b|\b(429|500|502|503|504|404|403|401)\b/i);
+    const matchedNum = codeMatch?.slice(1).find(Boolean);
+    if (matchedNum) code = Number(matchedNum);
+  }
+
+  // Extract gRPC / Gemini status string
+  let status: string | undefined;
+  const statusCandidates = [
+    typeof errObj.status === 'string' && !/^\d+$/.test(errObj.status) ? errObj.status : undefined,
+    typeof nestedErr?.status === 'string' ? nestedErr.status : undefined,
+  ];
+  for (const cand of statusCandidates) {
+    if (cand && cand.trim()) {
+      status = cand.trim().toUpperCase();
+      break;
+    }
+  }
+  if (!status) {
+    const statusMatch = sanitized.match(
+      /\b(UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|INTERNAL|PERMISSION_DENIED|UNAUTHENTICATED|NOT_FOUND|INVALID_ARGUMENT)\b/,
+    );
+    if (statusMatch) status = statusMatch[1];
+  }
+
+  const lower = sanitized.toLowerCase();
+
+  const isRateLimit =
+    code === 429 ||
+    status === 'RESOURCE_EXHAUSTED' ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('quota exceeded');
+
+  const isUnavailable =
+    code === 503 ||
+    status === 'UNAVAILABLE' ||
+    lower.includes('high demand') ||
+    lower.includes('service unavailable') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('overloaded');
+
+  const isNetworkTransient =
+    code === 502 ||
+    code === 504 ||
+    code === 500 ||
+    status === 'DEADLINE_EXCEEDED' ||
+    status === 'INTERNAL' ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('fetch failed') ||
+    lower.includes('socket hang up') ||
+    lower.includes('network error');
+
+  const isAuthError =
+    code === 401 ||
+    code === 403 ||
+    status === 'PERMISSION_DENIED' ||
+    status === 'UNAUTHENTICATED' ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('no gemini api key');
+
+  const isModelNotFound =
+    code === 404 ||
+    status === 'NOT_FOUND' ||
+    (lower.includes('model') && lower.includes('not found'));
+
+  const isPayloadFatal =
+    lower.includes('exceeds the 20 mb') ||
+    lower.includes('cannot analyze an empty') ||
+    status === 'INVALID_ARGUMENT';
+
+  const isTransient = !isAuthError && !isPayloadFatal && (isRateLimit || isUnavailable || isNetworkTransient);
+  const isNonRetryable = isAuthError || isPayloadFatal;
+
+  const shortReason = isUnavailable
+    ? '503 UNAVAILABLE (high demand)'
+    : isRateLimit
+      ? '429 RESOURCE_EXHAUSTED (rate limit)'
+      : isModelNotFound
+        ? '404 NOT_FOUND (model unavailable)'
+        : isAuthError
+          ? `${code ?? 403} AUTH_ERROR`
+          : code
+            ? `${code} ${status ?? 'ERROR'}`
+            : status ?? 'ERROR';
+
+  const conciseDetail =
+    sanitized.length > 180 ? `${sanitized.slice(0, 177)}...` : sanitized;
+
+  return {
+    code,
+    status,
+    isTransient,
+    isRateLimit,
+    isUnavailable,
+    isAuthError,
+    isModelNotFound,
+    isNonRetryable,
+    summary: conciseDetail ? `${shortReason}: ${conciseDetail}` : shortReason,
+  };
+}
+
+export interface BackoffOptions {
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  maxJitterMs?: number;
+  rng?: () => number;
+}
+
+/**
+ * Computes exponential backoff with bounded random jitter:
+ * retryIndex 0 -> ~1500ms + [0..400ms]
+ * retryIndex 1 -> ~3000ms + [0..400ms]
+ * retryIndex 2 -> ~6000ms + [0..400ms]
+ */
+export function computeBackoffDelayMs(
+  retryIndex: number,
+  options: BackoffOptions = {},
+): number {
+  const baseDelayMs = options.baseDelayMs ?? 1500;
+  const maxDelayMs = options.maxDelayMs ?? 12000;
+  const maxJitterMs = options.maxJitterMs ?? 400;
+  const rng = options.rng ?? Math.random;
+
+  const exponent = Math.max(0, Math.trunc(retryIndex));
+  const expDelay = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, exponent));
+  const rawJitter = Math.max(0, Math.min(1, rng())) * Math.max(0, maxJitterMs);
+  return Math.round(expDelay + rawJitter);
+}
+
+const VERCEL_ORIGIN_RE =
+  /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.vercel\.app$/i;
+const LOCAL_DEV_ORIGIN_RE = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
+const DEFAULT_ALLOWED_ORIGINS = ['https://pagiverse-1.onrender.com'];
+
+/**
+ * Validates whether a request Origin header is permitted for cross-origin API & SSE access
+ * (supports Vercel preview/prod domains, Render deployment, local dev, and configured env origins).
+ */
+export function isAllowedCorsOrigin(
+  origin: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (!origin) return false;
+  const normalized = origin.trim().replace(/\/+$/, '');
+  if (!normalized) return false;
+
+  if (VERCEL_ORIGIN_RE.test(normalized) || LOCAL_DEV_ORIGIN_RE.test(normalized)) {
+    return true;
+  }
+
+  if (DEFAULT_ALLOWED_ORIGINS.includes(normalized)) {
+    return true;
+  }
+
+  const configured = [env.ALLOWED_ORIGINS, env.FRONTEND_ORIGIN, env.CORS_ORIGINS]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .flatMap((v) => v.split(','))
+    .map((v) => v.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  return configured.includes(normalized);
+}
+
 export async function runWithConcurrency<T, R>(
   items: T[],
   limit: number,

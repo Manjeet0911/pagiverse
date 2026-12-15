@@ -4,22 +4,31 @@ import http from 'node:http';
 import { jsPDF } from 'jspdf';
 import {
   aggregateInsights,
+  classifyGeminiError,
+  computeBackoffDelayMs,
   countWords,
   deduplicateFlashcards,
   deduplicateGlossary,
   deduplicatePracticeQuestions,
   deduplicateStrings,
   extractChronologicalYear,
+  isAllowedCorsOrigin,
   isValidPdfBuffer,
   mergeMindMaps,
   packPagesByCharBudget,
   resolveApiKeys,
+  resolveModelChain,
   runWithConcurrency,
+  sanitizeErrorMessage,
   shouldUseMultimodalFallback,
   sortTimelineChronologically,
 } from './pipeline.ts';
-import { extractTextFromPdfBuffer } from './gemini.ts';
-import { createApp } from './app.ts';
+import {
+  extractTextFromPdfBuffer,
+  FailoverExhaustedError,
+  runWithKeyAndModelFailover,
+} from './gemini.ts';
+import { createApp, runWithRetries } from './app.ts';
 import { clearStore } from './store.ts';
 
 function makeWords(count: number, prefix = 'word'): string {
@@ -514,6 +523,238 @@ test('GET /api/document/:docId/events streams real-time SSE progress through com
       events.some((ev) => ev.step === 'analyze' || ev.step === 'compile' || ev.step === 'completed'),
       'Expected pipeline steps in SSE frames',
     );
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
+});
+
+test('classifyGeminiError detects 503 UNAVAILABLE, 429 RESOURCE_EXHAUSTED, auth failures, and redacts API keys', () => {
+  const err503 = classifyGeminiError(
+    new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'),
+  );
+  assert.equal(err503.code, 503);
+  assert.equal(err503.isUnavailable, true);
+  assert.equal(err503.isTransient, true);
+  assert.equal(err503.isNonRetryable, false);
+
+  const err429 = classifyGeminiError({ status: 429, message: 'RESOURCE_EXHAUSTED: Quota exceeded' });
+  assert.equal(err429.code, 429);
+  assert.equal(err429.isRateLimit, true);
+  assert.equal(err429.isTransient, true);
+
+  const secretLeak = sanitizeErrorMessage(
+    'Request failed for https://api.example.com?key=AIzaSySecretKey1234567890abcd with AIzaSyAnotherSecret99999',
+  );
+  assert.equal(secretLeak.includes('AIzaSy'), false);
+  assert.ok(secretLeak.includes('[REDACTED'));
+});
+
+test('computeBackoffDelayMs scales exponentially (~1.5s, ~3s, ~6s) with bounded jitter', () => {
+  assert.equal(computeBackoffDelayMs(0, { rng: () => 0 }), 1500);
+  assert.equal(computeBackoffDelayMs(0, { rng: () => 1 }), 1900);
+  assert.equal(computeBackoffDelayMs(1, { rng: () => 0.5 }), 3200);
+  assert.equal(computeBackoffDelayMs(2, { rng: () => 0.5 }), 6200);
+  assert.equal(computeBackoffDelayMs(5, { maxDelayMs: 10000, maxJitterMs: 400, rng: () => 0 }), 10000);
+});
+
+test('resolveModelChain returns defaults, honors GEMINI_MODEL/GEMINI_FALLBACK_MODEL, and deduplicates', () => {
+  assert.deepEqual(resolveModelChain({}), ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  assert.deepEqual(
+    resolveModelChain({ GEMINI_MODEL: 'gemini-4-hydrogen', GEMINI_FALLBACK_MODEL: 'gemini-4-hydrogen' }),
+    ['gemini-4-hydrogen'],
+  );
+  assert.deepEqual(
+    resolveModelChain({ GEMINI_MODEL: 'custom-primary', GEMINI_FALLBACK_MODEL: 'custom-backup' }),
+    ['custom-primary', 'custom-backup'],
+  );
+  assert.deepEqual(
+    resolveModelChain({ GEMINI_MODEL: 'custom-primary', GEMINI_FALLBACK_MODEL: '' }),
+    ['custom-primary'],
+  );
+});
+
+test('runWithKeyAndModelFailover rotates keys with backoff+jitter and falls back to secondary model on persistent 503/429', async () => {
+  const calls: Array<{ model: string; keyIndex: number; attempt: number }> = [];
+  const sleeps: number[] = [];
+  const statuses: string[] = [];
+  let fakeTime = 1_000_000;
+
+  const validJson = JSON.stringify({
+    summary: '### Page 1 Summary\n- Recovered cleanly via fallback model.',
+    key_points: ['Fallback preserved schema'],
+    timeline_dates: [],
+    historians_quotes: [],
+    cheat_sheet: ['Resilient retry'],
+    flashcards: [{ question: 'Did fallback work?', answer: 'Yes' }],
+    practice_questions: [],
+    mind_map: { label: 'Resilience', summary: 'Failover', branches: [] },
+    glossary: [],
+  });
+
+  const payload = await runWithKeyAndModelFailover(
+    async (_ai, model, meta) => {
+      calls.push({ model, keyIndex: meta.keyIndex, attempt: meta.attempt });
+      if (model === 'primary-model') {
+        throw Object.assign(new Error('503 UNAVAILABLE: high demand'), { status: 503 });
+      }
+      // First key on fallback model hits 429, second key succeeds
+      if (calls.filter((c) => c.model === 'fallback-model').length === 1) {
+        throw Object.assign(new Error('429 RESOURCE_EXHAUSTED: rate limit'), { status: 429 });
+      }
+      return validJson;
+    },
+    {
+      keys: ['AIzaSyFakeTestKeyOne11111', 'AIzaSyFakeTestKeyTwo22222'],
+      models: ['primary-model', 'fallback-model'],
+      maxAttemptsPerModel: 2,
+      totalBudgetMs: 30_000,
+      baseDelayMs: 1500,
+      maxJitterMs: 400,
+      rng: () => 0.5,
+      now: () => fakeTime,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        fakeTime += ms;
+      },
+      createClient: () => ({} as never),
+      label: 'Chunk #1',
+      onStatus: (stage) => statuses.push(stage),
+    },
+  );
+
+  assert.ok(payload.summary.includes('Recovered cleanly via fallback model.'));
+  assert.equal(
+    calls.filter((c) => c.model === 'primary-model').length,
+    4,
+    'Primary model should try 2 rounds across 2 rotated keys before falling back',
+  );
+  assert.equal(
+    calls.filter((c) => c.model === 'fallback-model').length,
+    2,
+    'Fallback model should rotate past 429 key to succeed on the second key',
+  );
+  assert.ok(
+    sleeps.includes(1700),
+    `Expected round exponential backoff + jitter (1700ms) in sleeps, got ${JSON.stringify(sleeps)}`,
+  );
+  assert.ok(
+    statuses.some((s) => s.includes('fallback-model')),
+    'Expected SSE status update noting backup model switch',
+  );
+});
+
+test('runWithRetries backs off on transient 503/429 and skips redundant retries on FailoverExhaustedError', async () => {
+  let attempts = 0;
+  const delays: number[] = [];
+
+  const recovered = await runWithRetries(
+    'Chunk #2',
+    async () => {
+      attempts++;
+      if (attempts < 3) {
+        throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+      }
+      return 'ok';
+    },
+    {
+      maxRetries: 3,
+      rng: () => 0.25,
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+    },
+  );
+  assert.equal(recovered, 'ok');
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [1600, 3100]);
+
+  let exhaustedCalls = 0;
+  await assert.rejects(
+    runWithRetries('Chunk #3', async () => {
+      exhaustedCalls++;
+      throw new FailoverExhaustedError('All keys and models exhausted', 503);
+    }),
+    /All keys and models exhausted/,
+  );
+  assert.equal(exhaustedCalls, 1, 'Should not stack outer retries after FailoverExhaustedError');
+});
+
+test('CORS allows Vercel frontends, Render origin, and configured origins for fetch and SSE while rejecting untrusted origins', async () => {
+  assert.equal(isAllowedCorsOrigin('https://pagiverse.vercel.app', {}), true);
+  assert.equal(isAllowedCorsOrigin('https://pagiverse-git-main-team.vercel.app', {}), true);
+  assert.equal(isAllowedCorsOrigin('https://pagiverse-1.onrender.com', {}), true);
+  assert.equal(isAllowedCorsOrigin('http://localhost:3000', {}), true);
+  assert.equal(isAllowedCorsOrigin('https://evil.example.com', {}), false);
+  assert.equal(
+    isAllowedCorsOrigin('https://study.customdomain.edu', {
+      ALLOWED_ORIGINS: 'https://study.customdomain.edu, https://other.edu',
+    }),
+    true,
+  );
+
+  clearStore();
+  const app = createApp({
+    extractPdf: async () => ({
+      totalPages: 1,
+      pages: [{ page_num: 1, text: makeWords(65, 'cors') }],
+    }),
+    analyzeChunk: async () => ({
+      summary: '### Page 1 Summary\n- CORS verified.',
+      key_points: ['CORS works for fetch and SSE'],
+      timeline_dates: [],
+      historians_quotes: [],
+      cheat_sheet: [],
+      flashcards: [],
+      practice_questions: [],
+      mind_map: { id: 'root', label: 'CORS', summary: 'Headers', branches: [] },
+      glossary: [],
+    }),
+    analyzeMultimodalPdf: async () => {
+      throw new Error('Unexpected multimodal fallback');
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const vercelOrigin = 'https://pagiverse-web.vercel.app';
+    const preflightRes = await fetch(`${baseUrl}/api/upload`, {
+      method: 'OPTIONS',
+      headers: { Origin: vercelOrigin },
+    });
+    assert.equal(preflightRes.status, 204);
+    assert.equal(preflightRes.headers.get('access-control-allow-origin'), vercelOrigin);
+
+    const untrustedRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://untrusted-site.example.org' },
+    });
+    assert.equal(untrustedRes.status, 200);
+    assert.equal(untrustedRes.headers.get('access-control-allow-origin'), null);
+
+    const form = new FormData();
+    form.append('file', new Blob(['%PDF-1.7 cors-test'], { type: 'application/pdf' }), 'cors.pdf');
+    const uploadRes = await fetch(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Origin: vercelOrigin },
+      body: form,
+    });
+    assert.equal(uploadRes.status, 200);
+    assert.equal(uploadRes.headers.get('access-control-allow-origin'), vercelOrigin);
+    const uploaded = (await uploadRes.json()) as { id: string };
+
+    const sseRes = await fetch(`${baseUrl}/api/document/${uploaded.id}/events`, {
+      headers: { Origin: vercelOrigin },
+    });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get('access-control-allow-origin'), vercelOrigin);
+    assert.ok(sseRes.headers.get('content-type')?.includes('text/event-stream'));
+    await sseRes.text();
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve())),

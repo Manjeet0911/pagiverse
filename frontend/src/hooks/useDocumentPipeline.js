@@ -1,11 +1,15 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 
-const rawApiUrl = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
-const API_BASE_URL = rawApiUrl
-  ? rawApiUrl.endsWith('/api')
-    ? rawApiUrl
-    : `${rawApiUrl}/api`
-  : '/api';
+export function resolveApiBaseUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '/api';
+  if (trimmed.endsWith('/api')) return trimmed;
+  return `${trimmed}/api`;
+}
+
+const API_BASE_URL = resolveApiBaseUrl(
+  typeof import.meta !== 'undefined' ? import.meta.env?.VITE_API_URL : '',
+);
 
 const INITIAL_PROGRESS = {
   step: 'extract',

@@ -3,9 +3,13 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import multer from 'multer';
 import {
   aggregateInsights,
+  classifyGeminiError,
+  computeBackoffDelayMs,
+  isAllowedCorsOrigin,
   isValidPdfBuffer,
   packPagesByCharBudget,
   runWithConcurrency,
+  sanitizeErrorMessage,
   shouldUseMultimodalFallback,
   type AnalyticsPayload,
 } from './pipeline.ts';
@@ -25,13 +29,14 @@ import {
   analyzePdfMultimodalWithAI,
   extractPdfPages,
   generateInsightsFromAI,
+  type GeminiCallOptions,
   type PdfExtractionResult,
 } from './gemini.ts';
 
 export interface PipelineDeps {
   extractPdf: (buffer: Buffer) => Promise<PdfExtractionResult>;
-  analyzeChunk: (chunkText: string) => Promise<AnalyticsPayload>;
-  analyzeMultimodalPdf: (pdfBuffer: Buffer) => Promise<AnalyticsPayload>;
+  analyzeChunk: (chunkText: string, options?: GeminiCallOptions) => Promise<AnalyticsPayload>;
+  analyzeMultimodalPdf: (pdfBuffer: Buffer, options?: GeminiCallOptions) => Promise<AnalyticsPayload>;
 }
 
 const defaultDeps: PipelineDeps = {
@@ -40,33 +45,83 @@ const defaultDeps: PipelineDeps = {
   analyzeMultimodalPdf: analyzePdfMultimodalWithAI,
 };
 
-async function runWithRetries<T>(
+export interface ChunkRetryOptions {
+  maxRetries?: number;
+  totalBudgetMs?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  maxJitterMs?: number;
+  onRetry?: (attempt: number, delayMs: number, reason: string) => void;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  rng?: () => number;
+}
+
+export async function runWithRetries<T>(
   label: string,
   operation: () => Promise<T>,
+  options: ChunkRetryOptions = {},
 ): Promise<T> {
-  const maxRetries = 3;
+  const maxRetries = Math.max(1, options.maxRetries ?? 3);
+  const totalBudgetMs = Math.max(1000, options.totalBudgetMs ?? 60_000);
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = options.now ?? Date.now;
+  const rng = options.rng ?? Math.random;
+  const startTime = now();
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     try {
-      if (attempt > 0) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
-      }
       return await operation();
     } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-      console.warn(`[${label}] Attempt ${attempt + 1} failed: ${lastError.message}`);
-      if (
-        lastError.message.includes('No Gemini API key') ||
-        lastError.message.includes('API_KEY_INVALID') ||
-        lastError.message.includes('exceeds the 20 MB')
-      ) {
+      const classified = classifyGeminiError(err);
+      const safeMsg = sanitizeErrorMessage(
+        err instanceof Error ? err.message : String(err),
+      );
+      lastError = err instanceof Error ? err : new Error(safeMsg);
+
+      console.warn(
+        `[${label}] Attempt ${attempt + 1}/${maxRetries} failed — ${classified.summary}`,
+      );
+
+      // Do not stack redundant outer retries if key rotation + model fallback already ran
+      const exhaustedFailover =
+        typeof err === 'object' &&
+        err !== null &&
+        (err as { exhaustedFailover?: boolean }).exhaustedFailover === true;
+
+      if (classified.isNonRetryable || exhaustedFailover) {
         throw lastError;
+      }
+
+      if (attempt < maxRetries - 1) {
+        const remainingMs = totalBudgetMs - (now() - startTime);
+        if (remainingMs <= 250) {
+          console.warn(`[${label}] Retry budget (${totalBudgetMs}ms) reached; aborting retries.`);
+          break;
+        }
+
+        const rawDelayMs = computeBackoffDelayMs(attempt, {
+          baseDelayMs: options.baseDelayMs ?? 1500,
+          maxDelayMs: options.maxDelayMs ?? 12_000,
+          maxJitterMs: options.maxJitterMs ?? 400,
+          rng,
+        });
+        const boundedDelayMs = Math.min(rawDelayMs, Math.max(0, remainingMs - 100));
+
+        console.warn(
+          `[${label}] Backing off ${boundedDelayMs}ms before retry ${attempt + 2}/${maxRetries}...`,
+        );
+        options.onRetry?.(attempt + 2, boundedDelayMs, classified.summary);
+        if (boundedDelayMs > 0) {
+          await sleep(boundedDelayMs);
+        }
       }
     }
   }
 
-  throw lastError ?? new Error(`${label} failed after ${maxRetries} retries.`);
+  throw lastError ?? new Error(`${label} failed after ${maxRetries} attempts.`);
 }
 
 export async function processPdfDocument(
@@ -102,8 +157,20 @@ export async function processPdfDocument(
         progress: 45,
       });
 
-      const multimodalResult = await runWithRetries('Multimodal PDF', () =>
-        deps.analyzeMultimodalPdf(fileBuffer),
+      const multimodalResult = await runWithRetries(
+        'Multimodal PDF',
+        () =>
+          deps.analyzeMultimodalPdf(fileBuffer, {
+            label: 'Multimodal PDF',
+            onStatus: (stage) => updateDocumentProgress(docId, { step: 'analyze', stage }),
+          }),
+        {
+          onRetry: (attempt) =>
+            updateDocumentProgress(docId, {
+              step: 'analyze',
+              stage: `Temporary AI demand spike — retrying visual PDF analysis (attempt ${attempt}/3)...`,
+            }),
+        },
       );
 
       updateDocumentProgress(docId, {
@@ -142,7 +209,30 @@ export async function processPdfDocument(
     });
 
     const insightsResults = await runWithConcurrency(chunks, 2, async (chunk, idx) => {
-      const result = await runWithRetries(`Chunk #${idx + 1}`, () => deps.analyzeChunk(chunk));
+      const chunkLabel = `Chunk #${idx + 1}`;
+      const result = await runWithRetries(
+        chunkLabel,
+        () =>
+          deps.analyzeChunk(chunk, {
+            label: chunkLabel,
+            onStatus: (stage) =>
+              updateDocumentProgress(docId, {
+                step: 'analyze',
+                processedChunks: completedChunks,
+                totalChunks: chunks.length,
+                stage: `${chunkLabel}: ${stage}`,
+              }),
+          }),
+        {
+          onRetry: (attempt) =>
+            updateDocumentProgress(docId, {
+              step: 'analyze',
+              processedChunks: completedChunks,
+              totalChunks: chunks.length,
+              stage: `${chunkLabel} hit temporary rate/demand limit — retrying (attempt ${attempt}/3)...`,
+            }),
+        },
+      );
       completedChunks++;
       const chunkProgress = 38 + Math.round((completedChunks / chunks.length) * 50);
       updateDocumentProgress(docId, {
@@ -168,7 +258,8 @@ export async function processPdfDocument(
     saveAnalytics(docId, aggregated);
     updateDocumentStatus(docId, 'completed');
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'PDF analytics pipeline failed.';
+    const rawMessage = err instanceof Error ? err.message : 'PDF analytics pipeline failed.';
+    const message = sanitizeErrorMessage(rawMessage) || 'PDF analytics pipeline failed.';
     console.error(`[Pipeline] Document ${docId} failed:`, message);
     updateDocumentStatus(docId, 'failed', message);
   }
@@ -313,6 +404,29 @@ export function createApiRouter(deps: PipelineDeps = defaultDeps): express.Route
 
 export function createApp(deps: PipelineDeps = defaultDeps): express.Express {
   const app = express();
+
+  // Cross-origin support for split Vercel frontend -> Render backend deployments
+  // (covers both standard fetch calls and EventSource SSE streams on /api/*)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    if (origin && isAllowedCorsOrigin(origin, process.env)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Cache-Control, Pragma, Authorization',
+      );
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    next();
+  });
+
   app.use(express.json());
   app.use('/api', createApiRouter(deps));
   return app;
