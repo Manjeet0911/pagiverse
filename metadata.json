@@ -1,0 +1,8 @@
+{
+  "name": "Pagiverse",
+  "description": "AI-powered academic document analytics platform that transforms PDFs into page summaries, deep insights, timelines, quotes, exam cheat-sheets, and interactive flashcards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

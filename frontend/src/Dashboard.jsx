@@ -1,452 +1,502 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   FileText, Upload, Sparkles, Calendar, BookOpen,
-  Layers, HelpCircle, ChevronRight, Check, ArrowRight,
-  X, Trash2, History, PanelLeftClose, PanelLeftOpen,
-  Download, ChevronDown, ChevronUp
+  Layers, HelpCircle, ChevronRight,
+  X, PanelLeftClose, PanelLeftOpen,
+  Download, ChevronDown, ChevronUp, AlertCircle,
+  Search, Copy, Check, FileSpreadsheet, ClipboardCheck,
+  CheckCircle2, Target, Network, BookMarked, FileDown, Filter
 } from 'lucide-react';
-
-// 🚀 PRODUCTION LIVE BACKEND CLUSTER ENDPOINT
-const API_BASE_URL = "https://pagiverse.onrender.com";
+import {
+  HISTORY_STORAGE_KEY,
+  detectDomainHeaders,
+  downloadAnalyticsReport,
+  exportFlashcardsAnkiCsv,
+  exportFullStudyKitMarkdown,
+  filterAnalyticsByQuery,
+  formatSectionAsMarkdown,
+  saveHistoryWithQuotaProtection,
+} from './utils/analytics.js';
+import { countMindMapNodes } from './utils/mindMapLayout.js';
+import { inspectPdfFile } from './utils/pdfPreflight.js';
+import { computeStudyReadiness } from './utils/studyProgress.js';
+import { SAMPLE_STUDY_KITS } from './data/sampleStudyKits.js';
+import { useDocumentPipeline } from './hooks/useDocumentPipeline.js';
+import { useStudyProgress } from './hooks/useStudyProgress.js';
+import ProgressStepper from './components/ProgressStepper.jsx';
+import FlashcardDeck from './components/FlashcardDeck.jsx';
+import PracticeQuiz from './components/PracticeQuiz.jsx';
+import PdfUploadCard from './components/PdfUploadCard.jsx';
+import WelcomeWorkspace from './components/WelcomeWorkspace.jsx';
+import MindMapViewer from './components/MindMapViewer.jsx';
+import GlossaryPanel from './components/GlossaryPanel.jsx';
+import ArchiveSidebar from './components/ArchiveSidebar.jsx';
 
 // ── TAB COLOR PALETTES ──────────────────────────────────────────────────────
 const TAB_PALETTE = {
-  summary:    { bg: 'bg-emerald-50/70', border: 'border-emerald-200', accent: 'border-l-emerald-500', badge: 'bg-emerald-100 border-emerald-300 text-emerald-800', label: 'text-emerald-700' },
-  key_points: { bg: 'bg-sky-50/70',     border: 'border-sky-200',     accent: 'border-l-sky-500',     badge: 'bg-sky-100 border-sky-300 text-sky-800',             label: 'text-sky-700' },
-  timeline:   { bg: 'bg-amber-50/70',   border: 'border-amber-200',   accent: 'border-l-amber-400',   badge: 'bg-amber-100 border-amber-300 text-amber-800',       label: 'text-amber-700' },
-  quotes:     { bg: 'bg-indigo-50/70',  border: 'border-indigo-200',  accent: 'border-l-indigo-500',  badge: 'bg-indigo-100 border-indigo-300 text-indigo-800',    label: 'text-indigo-700' },
-  cheat_sheet:{ bg: 'bg-rose-50/70',    border: 'border-rose-200',    accent: 'border-l-rose-500',    badge: 'bg-rose-100 border-rose-300 text-rose-800',          label: 'text-rose-700' },
-  flashcards: { bg: 'bg-purple-50/70',  border: 'border-purple-200',  accent: 'border-l-purple-500',  badge: 'bg-purple-100 border-purple-300 text-purple-800',    label: 'text-purple-700' },
+  summary:     { bg: 'bg-emerald-50/70', border: 'border-emerald-200', accent: 'border-l-emerald-500', badge: 'bg-emerald-100 border-emerald-300 text-emerald-800', label: 'text-emerald-700' },
+  mind_map:    { bg: 'bg-cyan-50/70',    border: 'border-cyan-200',    accent: 'border-l-cyan-500',    badge: 'bg-cyan-100 border-cyan-300 text-cyan-800',          label: 'text-cyan-700' },
+  key_points:  { bg: 'bg-sky-50/70',     border: 'border-sky-200',     accent: 'border-l-sky-500',     badge: 'bg-sky-100 border-sky-300 text-sky-800',             label: 'text-sky-700' },
+  glossary:    { bg: 'bg-blue-50/70',    border: 'border-blue-200',    accent: 'border-l-blue-500',    badge: 'bg-blue-100 border-blue-300 text-blue-800',          label: 'text-blue-700' },
+  timeline:    { bg: 'bg-amber-50/70',   border: 'border-amber-200',   accent: 'border-l-amber-400',   badge: 'bg-amber-100 border-amber-300 text-amber-800',       label: 'text-amber-700' },
+  quotes:      { bg: 'bg-indigo-50/70',  border: 'border-indigo-200',  accent: 'border-l-indigo-500',  badge: 'bg-indigo-100 border-indigo-300 text-indigo-800',    label: 'text-indigo-700' },
+  cheat_sheet: { bg: 'bg-rose-50/70',    border: 'border-rose-200',    accent: 'border-l-rose-500',    badge: 'bg-rose-100 border-rose-300 text-rose-800',          label: 'text-rose-700' },
+  flashcards:  { bg: 'bg-purple-50/70',  border: 'border-purple-200',  accent: 'border-l-purple-500',  badge: 'bg-purple-100 border-purple-300 text-purple-800',    label: 'text-purple-700' },
+  quiz:        { bg: 'bg-teal-50/70',    border: 'border-teal-200',    accent: 'border-l-teal-500',    badge: 'bg-teal-100 border-teal-300 text-teal-800',          label: 'text-teal-700' },
 };
-
-// ── FLASHCARD COMPONENT ─────────────────────────────────────────────────────
-function Flashcard({ question, answer, index }) {
-  const [flipped, setFlipped] = useState(false);
-
-  const answerPastels = [
-    'bg-sky-50/80 border-sky-200 text-sky-950',
-    'bg-emerald-50/80 border-emerald-200 text-emerald-950',
-    'bg-amber-50/80 border-amber-200 text-amber-950',
-    'bg-purple-50/80 border-purple-200 text-purple-950',
-    'bg-rose-50/80 border-rose-200 text-rose-950',
-    'bg-teal-50/80 border-teal-200 text-teal-950',
-  ];
-  const answerColor = answerPastels[index % answerPastels.length];
-
-  return (
-    <div
-      className="h-60 cursor-pointer [perspective:1000px] group"
-      onClick={() => setFlipped(!flipped)}
-    >
-      <div
-        className={`relative w-full h-full transition-transform duration-500 ease-in-out [transform-style:preserve-3d] ${
-          flipped ? '[transform:rotateY(180deg)]' : '[transform:rotateY(0deg)]'
-        }`}
-      >
-        {/* FRONT */}
-        <div className="absolute inset-0 w-full h-full bg-white border-2 border-slate-200 p-6 rounded-2xl [backface-visibility:hidden] flex flex-col justify-between shadow-sm hover:border-slate-300 hover:shadow-md transition-all">
-          <div>
-            <span className="inline-block text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 bg-slate-100 px-3 py-1 rounded-full mb-3">
-              QUESTION
-            </span>
-            <p className="text-[15px] font-black text-slate-900 leading-snug">{question}</p>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">#{String(index + 1).padStart(2, '0')}</span>
-            <span className="text-[10px] font-semibold text-slate-400 flex items-center gap-1">
-              <span className="w-3 h-3 border-2 border-slate-300 rounded-full inline-block" />
-              Tap to reveal
-            </span>
-          </div>
-        </div>
-
-        {/* BACK */}
-        <div className={`absolute inset-0 w-full h-full border-2 ${answerColor} p-6 rounded-2xl [backface-visibility:hidden] [transform:rotateY(180deg)] flex flex-col justify-between shadow-sm`}>
-          <div>
-            <span className="inline-block text-[10px] font-black uppercase tracking-[0.2em] opacity-60 bg-black/5 px-3 py-1 rounded-full mb-3">
-              ANSWER
-            </span>
-            <p className="text-[15px] font-black leading-relaxed overflow-y-auto max-h-32 no-scrollbar">
-              {answer}
-            </p>
-          </div>
-          <span className="text-[10px] font-semibold opacity-50 text-right">Tap to return</span>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export default function Dashboard() {
   const [file, setFile] = useState(null);
-  const [dragActive, setDragActive] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [loadingStage, setLoadingStage] = useState(0);
+  const [preflight, setPreflight] = useState(null);
+  const [inspectingFile, setInspectingFile] = useState(false);
+  const [uploadInlineError, setUploadInlineError] = useState('');
+  const [windowDragActive, setWindowDragActive] = useState(false);
+
+  const [activeDocId, setActiveDocId] = useState('');
+  const [activeFilename, setActiveFilename] = useState('');
+  const [isSampleKit, setIsSampleKit] = useState(false);
   const [data, setData] = useState(null);
   const [activeTab, setActiveTab] = useState('summary');
-  const [uploadProgress, setUploadProgress] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [navCollapsed, setNavCollapsed] = useState(false);
-  const [historyList, setHistoryList] = useState([]);
-  const [downloadingPdf, setDownloadingPdf] = useState(false);
-
-  const [dynamicTab3Title, setDynamicTab3Title] = useState('Timeline & Chronology');
-  const [dynamicTab3Sub, setDynamicTab3Sub] = useState('Date historical structures');
-  const [dynamicTab4Title, setDynamicTab4Title] = useState('Quotes, Laws & Acts');
-  const [dynamicTab4Sub, setDynamicTab4Sub] = useState('Verbatim high weightage indices');
-
-  const fileInputRef = useRef(null);
-  const resultsRef = useRef(null);
-
-  const stages = [
-    "Establishing handshake with production container cluster...",
-    "Streaming raw binary buffers via multipart network layer...",
-    "Reading layout matrix and running structural bounds calculation...",
-    "Isolating textual streams from individual page blocks...",
-    "Executing single-shot injection into Gemini core pipeline...",
-    "Parsing high-density abstract academic content configurations...",
-    "Generating deep insights matrix and matching chronological dates...",
-    "Validating historian quotes, structural acts, and statutory laws...",
-    "Formatting dynamic JSON model to construct interactive flashcards...",
-    "Final structural audit completed. Rendering dashboard viewport...",
-  ];
-
-  useEffect(() => {
-    const localHistory = localStorage.getItem('pagiverse_tabbed_private_history');
-    if (localHistory) {
-      try { setHistoryList(JSON.parse(localHistory)); }
-      catch (_) { setHistoryList([]); }
+  const [historyList, setHistoryList] = useState(() => {
+    try {
+      const localHistory = localStorage.getItem(HISTORY_STORAGE_KEY);
+      return localHistory ? JSON.parse(localHistory) : [];
+    } catch {
+      return [];
     }
+  });
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeTopicFilter, setActiveTopicFilter] = useState('');
+  const [copiedTarget, setCopiedTarget] = useState('');
+  const [weakFocusConfig, setWeakFocusConfig] = useState({
+    nonce: 0,
+    unmasteredCards: false,
+    missedQuizKeys: null,
+  });
+
+  const {
+    loading,
+    progressState,
+    errorMessage,
+    setErrorMessage,
+    uploadDocument,
+    cancelPipeline,
+  } = useDocumentPipeline();
+
+  const {
+    allProgress,
+    getDocProgress,
+    setFlashcardRating,
+    resetFlashcardProgress,
+    setQuizAnswer,
+    clearQuizAnswers,
+    markNodeVisited,
+    togglePageReviewed,
+    deleteDocProgress,
+    clearAllProgress,
+  } = useStudyProgress();
+
+  const resultsRef = useRef(null);
+  const copyTimerRef = useRef(null);
+  const dragDepthRef = useRef(0);
+
+  const domainHeaders = useMemo(() => detectDomainHeaders(data), [data]);
+  const dynamicTab3Title = domainHeaders.tab3Title;
+  const dynamicTab4Title = domainHeaders.tab4Title;
+
+  const filteredData = useMemo(
+    () => filterAnalyticsByQuery(data, searchQuery),
+    [data, searchQuery],
+  );
+
+  const activeDocKey = activeDocId || activeFilename || '';
+  const activeDocProgress = useMemo(
+    () => getDocProgress(activeDocKey),
+    [getDocProgress, activeDocKey],
+  );
+  const readiness = useMemo(
+    () => computeStudyReadiness(data, activeDocProgress),
+    [data, activeDocProgress],
+  );
+
+  // Clean up copy feedback timer on unmount
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
   }, []);
 
-  useEffect(() => {
-    if (!data) return;
-    const joinedContent = [
-      data.summary || '',
-      Array.isArray(data.key_points) ? data.key_points.join(' ') : '',
-      Array.isArray(data.cheat_sheet) ? data.cheat_sheet.join(' ') : '',
-    ].join(' ').toLowerCase();
+  const handleSelectFile = useCallback(
+    async (chosenFile) => {
+      if (!chosenFile) return;
+      setErrorMessage('');
+      setUploadInlineError('');
+      setInspectingFile(true);
+      const report = await inspectPdfFile(chosenFile);
+      setInspectingFile(false);
 
-    if (joinedContent.includes('algorithm') || joinedContent.includes('complexity') || joinedContent.includes('sorting') || joinedContent.includes('big-o') || joinedContent.includes('daa') || joinedContent.includes('tree')) {
-      setDynamicTab3Title('Model & Algorithm Evolution');
-      setDynamicTab3Sub('Algorithmic execution sequences');
-      setDynamicTab4Title('Complexity Rules & Logic');
-      setDynamicTab4Sub('Time/space complexity metrics');
-    } else if (joinedContent.includes('theorem') || joinedContent.includes('proof') || joinedContent.includes('induction') || joinedContent.includes('discrete') || joinedContent.includes('math')) {
-      setDynamicTab3Title('Sequential Steps & Proofs');
-      setDynamicTab3Sub('Logical structure proofs sequences');
-      setDynamicTab4Title('Axioms, Theorems & Corollaries');
-      setDynamicTab4Sub('Core properties structural formulas');
-    } else if (joinedContent.includes('kernel') || joinedContent.includes('scheduling') || joinedContent.includes('operating') || joinedContent.includes('protocol') || joinedContent.includes('memory') || joinedContent.includes('process')) {
-      setDynamicTab3Title('System State Chronology');
-      setDynamicTab3Sub('CPU process scheduling timelines');
-      setDynamicTab4Title('Standards, Protocols & Limits');
-      setDynamicTab4Sub('RFC standards and system deadlocks');
-    } else {
-      setDynamicTab3Title('Timeline & Chronology');
-      setDynamicTab3Sub('Date historical structures');
-      setDynamicTab4Title('Quotes, Laws & Acts');
-      setDynamicTab4Sub('Verbatim high weightage indices');
-    }
-  }, [data]);
-
-  useEffect(() => {
-    let interval;
-    if (loading) {
-      interval = setInterval(() => {
-        setLoadingStage((prev) => (prev === stages.length - 1 ? prev : prev + 1));
-      }, 3500);
-    } else {
-      setLoadingStage(0);
-    }
-    return () => clearInterval(interval);
-  }, [loading]);
-
-  const handleDrag = (e) => {
-    e.preventDefault(); e.stopPropagation();
-    if (e.type === 'dragenter' || e.type === 'dragover') setDragActive(true);
-    else if (e.type === 'dragleave') setDragActive(false);
-  };
-
-  const handleDrop = (e) => {
-    e.preventDefault(); e.stopPropagation(); setDragActive(false);
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      const droppedFile = e.dataTransfer.files[0];
-      if (droppedFile.type === 'application/pdf') setFile(droppedFile);
-      else alert('Strict verification: Please drop valid PDF data matrices only.');
-    }
-  };
-
-  const handleFileChange = (e) => {
-    if (e.target.files && e.target.files[0]) setFile(e.target.files[0]);
-  };
-
-  const handleUpload = async (e) => {
-    e.preventDefault();
-    if (!file) return;
-    const formData = new FormData();
-    formData.append('file', file);
-    loadingTimeoutEnforcer();
-    setLoading(true);
-    setUploadProgress(15);
-    setData(null);
-    try {
-      const response = await fetch(`${API_BASE_URL}/upload`, { method: 'POST', body: formData });
-      const result = await response.json();
-      if (result && result.id) {
-        setUploadProgress(40);
-        pollAnalytics(result.id, file.name);
-      } else {
-        alert('Backend sync failed. Please try again.');
-        setLoading(false);
+      if (!report.valid) {
+        setFile(null);
+        setPreflight(null);
+        setUploadInlineError(report.reason);
+        return;
       }
-    } catch (error) {
-      console.error(error);
-      alert('Pipeline Execution Exception. Render instance container might be warming up.');
-      setLoading(false);
-    }
-  };
 
-  const loadingTimeoutEnforcer = () => {
-    setTimeout(() => {
-      setUploadProgress((p) => (p > 0 && p < 90 ? p + 5 : p));
-    }, 12000);
-  };
+      setFile(chosenFile);
+      setPreflight(report);
+    },
+    [setErrorMessage],
+  );
 
-  const pollAnalytics = async (docId, fileName) => {
-    let completed = false;
-    let attempts = 0;
-    const maxAttempts = 150;
+  // Full-window drag-and-drop overlay so users can drop a PDF anywhere
+  useEffect(() => {
+    const hasFiles = (e) =>
+      Array.from(e.dataTransfer?.types || []).includes('Files');
 
-    while (!completed && attempts < maxAttempts) {
-      try {
-        setUploadProgress(40 + Math.min(attempts * 0.4, 59));
-        await new Promise((r) => setTimeout(r, 3000));
+    const onDragEnter = (e) => {
+      if (!hasFiles(e) || loading) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setWindowDragActive(true);
+    };
 
-        const res = await fetch(`${API_BASE_URL}/document/${docId}`, {
-          headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' }
-        });
-        const statusCheck = await res.json();
+    const onDragOver = (e) => {
+      if (!hasFiles(e) || loading) return;
+      e.preventDefault();
+    };
 
-        if (statusCheck.status === 'completed') {
-          const dataRes = await fetch(`${API_BASE_URL}/document/${docId}/analytics`);
-          const result = await dataRes.json();
-          if (result) {
-            const parsedData = {
-              summary: result.summary || '',
-              key_points: Array.isArray(result.key_points) ? result.key_points : [],
-              timeline_dates: Array.isArray(result.timeline_dates) ? result.timeline_dates : [],
-              historians_quotes: Array.isArray(result.historians_quotes) ? result.historians_quotes : [],
-              cheat_sheet: Array.isArray(result.cheat_sheet) ? result.cheat_sheet : [],
-              flashcards: Array.isArray(result.flashcards) ? result.flashcards : [],
-            };
-
-            window.requestAnimationFrame(() => {
-              setData(parsedData);
-              const newHistoryItem = { id: docId, filename: fileName, analytics: parsedData };
-              setHistoryList((prev) => {
-                const updated = [newHistoryItem, ...prev.filter((item) => item.id !== docId)];
-                localStorage.setItem('pagiverse_tabbed_private_history', JSON.stringify(updated));
-                return updated;
-              });
-              setUploadProgress(100);
-            });
-          }
-          completed = true;
-          setTimeout(() => {
-            if (resultsRef.current) resultsRef.current.scrollIntoView({ behavior: 'smooth' });
-          }, 500);
-        } else if (statusCheck.status === 'failed') {
-          alert('Analytics Engine processing exception on Render container layer.');
-          completed = true;
-        }
-      } catch (err) {
-        console.error("Polling interruption status exception:", err);
+    const onDragLeave = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setWindowDragActive(false);
       }
-      attempts++;
-    }
-    setLoading(false);
+    };
+
+    const onDrop = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setWindowDragActive(false);
+      if (!loading && e.dataTransfer?.files?.[0]) {
+        void handleSelectFile(e.dataTransfer.files[0]);
+      }
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [loading, handleSelectFile]);
+
+  const handleClearFile = () => {
+    setFile(null);
+    setPreflight(null);
+    setUploadInlineError('');
+    setErrorMessage('');
   };
 
-  const poolSampleSnapshot = (item) => {
-    setLoading(true);
+  const handleUpload = async () => {
+    if (!file || !preflight?.valid) return;
+
+    setSearchQuery('');
+    setActiveTopicFilter('');
     setData(null);
-    setTimeout(() => {
-      setData(item.analytics);
-      setLoading(false);
+    setIsSampleKit(false);
+    setActiveDocId('');
+    setActiveFilename(file.name);
+    setWeakFocusConfig({ nonce: 0, unmasteredCards: false, missedQuizKeys: null });
+
+    await uploadDocument(file, (docId, fileName, parsedData) => {
+      setActiveDocId(docId);
+      setActiveFilename(fileName);
+      setIsSampleKit(false);
+      setData(parsedData);
+      setActiveTab('summary');
+      const newHistoryItem = { id: docId, filename: fileName, analytics: parsedData };
+      setHistoryList((prev) => {
+        const updated = [newHistoryItem, ...prev.filter((item) => item.id !== docId)];
+        return saveHistoryWithQuotaProtection(updated);
+      });
       setTimeout(() => {
-        if (resultsRef.current) resultsRef.current.scrollIntoView({ behavior: 'smooth' });
-      }, 100);
-    }, 500);
+        if (resultsRef.current) {
+          resultsRef.current.scrollIntoView({ behavior: 'smooth' });
+        }
+      }, 200);
+    });
+  };
+
+  const handleCancelAnalysis = () => {
+    cancelPipeline();
+    setErrorMessage('Analysis cancelled. You can upload another PDF or open a sample study kit.');
+  };
+
+  const loadSampleKit = (kit) => {
+    if (!kit) return;
+    cancelPipeline();
+    setErrorMessage('');
+    setUploadInlineError('');
+    setSearchQuery('');
+    setActiveTopicFilter('');
+    setIsSampleKit(true);
+    setActiveDocId(kit.id);
+    setActiveFilename(kit.filename);
+    setData(kit.analytics);
+    setActiveTab('summary');
+    setWeakFocusConfig({ nonce: 0, unmasteredCards: false, missedQuizKeys: null });
+    setTimeout(() => {
+      if (resultsRef.current) resultsRef.current.scrollIntoView({ behavior: 'smooth' });
+    }, 100);
+  };
+
+  const handleSwitchToUpload = () => {
+    cancelPipeline();
+    setData(null);
+    setIsSampleKit(false);
+    setActiveDocId('');
+    setActiveFilename('');
+    setSearchQuery('');
+    setActiveTopicFilter('');
+    setErrorMessage('');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const loadArchiveItem = (item) => {
+    cancelPipeline();
+    setErrorMessage('');
+    setSearchQuery('');
+    setActiveTopicFilter('');
+    setIsSampleKit(false);
+    setActiveDocId(item.id || item.filename || '');
+    setActiveFilename(item.filename || '');
+    setData(item.analytics);
+    setActiveTab('summary');
+    setWeakFocusConfig({ nonce: 0, unmasteredCards: false, missedQuizKeys: null });
+    setTimeout(() => {
+      if (resultsRef.current) resultsRef.current.scrollIntoView({ behavior: 'smooth' });
+    }, 100);
+  };
+
+  const handleJumpToTopic = (targetTab, topicLabel) => {
+    const cleaned = String(topicLabel || '').trim();
+    setSearchQuery(cleaned);
+    setActiveTopicFilter(cleaned);
+    setActiveTab(targetTab);
+    setTimeout(() => {
+      if (resultsRef.current) resultsRef.current.scrollIntoView({ behavior: 'smooth' });
+    }, 60);
+  };
+
+  const handleClearTopicFilter = () => {
+    setActiveTopicFilter('');
+    setSearchQuery('');
+  };
+
+  const handleReviewWeakSpots = () => {
+    if (!data) return;
+    if (readiness.weakFlashcardCount > 0) {
+      setSearchQuery('');
+      setActiveTopicFilter('');
+      setWeakFocusConfig((prev) => ({
+        nonce: prev.nonce + 1,
+        unmasteredCards: true,
+        missedQuizKeys: null,
+      }));
+      setActiveTab('flashcards');
+      return;
+    }
+
+    if (readiness.missedQuizCount > 0) {
+      const missedKeys = (data.practice_questions || [])
+        .map((q, idx) => ({
+          id: String(q?.question || '').trim() || `quiz-${idx}`,
+          correct_index: q.correct_index,
+        }))
+        .filter(
+          (q) =>
+            Object.prototype.hasOwnProperty.call(activeDocProgress.quizAnswers, q.id) &&
+            activeDocProgress.quizAnswers[q.id] !== q.correct_index,
+        )
+        .map((q) => q.id);
+
+      clearQuizAnswers(activeDocKey, missedKeys);
+      setSearchQuery('');
+      setActiveTopicFilter('');
+      setWeakFocusConfig((prev) => ({
+        nonce: prev.nonce + 1,
+        unmasteredCards: false,
+        missedQuizKeys: missedKeys,
+      }));
+      setActiveTab('quiz');
+    }
   };
 
   const deleteHistoryItem = (id, e) => {
     e.stopPropagation();
     setHistoryList((prev) => {
       const updated = prev.filter((item) => item.id !== id);
-      localStorage.setItem('pagiverse_tabbed_private_history', JSON.stringify(updated));
-      return updated;
+      return saveHistoryWithQuotaProtection(updated);
     });
+    deleteDocProgress(id);
+    if (!isSampleKit && activeDocId === id) {
+      setData(null);
+      setActiveDocId('');
+      setActiveFilename('');
+      setSearchQuery('');
+      setActiveTopicFilter('');
+      setConfirmClearHistory(false);
+    }
   };
 
   const clearAllHistory = () => {
-    if (window.confirm('Are you sure you want to permanently clear all local private analysis history?')) {
-      setHistoryList([]);
-      localStorage.removeItem('pagiverse_tabbed_private_history');
+    if (!confirmClearHistory) {
+      setConfirmClearHistory(true);
+      return;
+    }
+    setHistoryList([]);
+    try {
+      localStorage.removeItem(HISTORY_STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    clearAllProgress();
+    if (!isSampleKit) {
       setData(null);
+      setActiveDocId('');
+      setActiveFilename('');
+      setSearchQuery('');
+      setActiveTopicFilter('');
     }
-  };
-
-  const buildSummaryMap = (summaryText) => {
-    if (!summaryText) return {};
-    const rawLines = summaryText.split('\n');
-    const pageMap = {};
-    let currentKey = 'PAGE 01 INSIGHTS';
-    let pageCount = 1;
-    let hasKeysFound = false;
-
-    rawLines.forEach((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-
-      const lower = trimmed.toLowerCase();
-      if (lower.startsWith('page') || lower.startsWith('### page') || lower.startsWith('## page')) {
-        const match = trimmed.match(/\d+/);
-        const pageNum = match ? String(match[0]).padStart(2, '0') : String(pageCount++).padStart(2, '0');
-        currentKey = `PAGE ${pageNum} INSIGHTS`;
-        hasKeysFound = true;
-        if (!pageMap[currentKey]) pageMap[currentKey] = [];
-      } else {
-        if (!pageMap[currentKey]) pageMap[currentKey] = [];
-        const sanitizedLine = trimmed.replace(/^[\*\-\+]\s*/, '').trim();
-        if (sanitizedLine) {
-          pageMap[currentKey].push(sanitizedLine);
-        }
-      }
-    });
-
-    if (!hasKeysFound && rawLines.length > 0) {
-      const fallbackKey = 'PAGE 01 INSIGHTS';
-      pageMap[fallbackKey] = [];
-      rawLines.forEach(line => {
-        const cleaned = line.trim().replace(/^[\*\-\+]\s*/, '').trim();
-        if (cleaned) pageMap[fallbackKey].push(cleaned);
-      });
-    }
-
-    return pageMap;
+    setConfirmClearHistory(false);
   };
 
   const handleDownloadPdfReport = () => {
     if (!data) return;
     setDownloadingPdf(true);
-
+    setErrorMessage('');
     try {
-      const cheatArr = data.cheat_sheet?.length > 0 ? data.cheat_sheet : data.key_points?.slice(0, 10) || [];
-      const summaryBlocks = buildSummaryMap(data.summary);
-      const escHtml = (str) => String(str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/^\s*[\*\-\+]\s*/gm, '');
-
-      let summaryHtml = '';
-      if (Object.keys(summaryBlocks).length > 0) {
-        summaryHtml = Object.keys(summaryBlocks).map((header) => {
-          if (!summaryBlocks[header] || summaryBlocks[header].length === 0) return '';
-          return `
-            <div style="margin-bottom:24px;page-break-inside:avoid;">
-              <div style="display:inline-block;background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;font-size:11px;font-weight:900;letter-spacing:0.12em;text-transform:uppercase;padding:5px 12px;border-radius:8px;margin-bottom:8px;font-family:sans-serif;">✨ ${escHtml(header)}</div>
-              <div style="background:#ffffff;border:1px solid #e2e8f0;border-left:4px solid #10b981;border-radius:12px;padding:20px;box-shadow:0 1px 2px rgba(0,0,0,0.05);">
-                <p style="color:#030712;font-size:15px;font-weight:800;line-height:1.7;white-space:pre-line;margin:0;font-family:sans-serif;">${escHtml(summaryBlocks[header].join('\n\n'))}</p>
-              </div>
-            </div>
-          `;
-        }).join('');
-      }
-
-      const keyPointsHtml = Array.isArray(data.key_points) ? data.key_points.map((item, idx) => `
-        <div style="background:#f0f9ff;border:1px solid #e0f2fe;border-left:4px solid #0284c7;border-radius:12px;padding:16px;margin-bottom:12px;display:flex;gap:12px;page-break-inside:avoid;font-family:sans-serif;">
-          <span style="color:#0284c7;font-weight:900;font-size:13px;min-width:20px;">${String(idx+1).padStart(2,'0')}.</span>
-          <p style="color:#030712;font-size:14px;font-weight:800;line-height:1.6;margin:0;">${escHtml(item)}</p>
-        </div>
-      `).join('') : '';
-
-      const timelineHtml = Array.isArray(data.timeline_dates) ? data.timeline_dates.map(event => `
-        <div style="background:#fffbeb;border:1px solid #fef3c7;border-left:4px solid #d97706;border-radius:12px;padding:16px;margin-bottom:12px;page-break-inside:avoid;font-family:sans-serif;">
-          <p style="color:#451a03;font-size:14px;font-weight:800;line-height:1.6;margin:0;">${escHtml(event)}</p>
-        </div>
-      `).join('') : '';
-
-      const quotesHtml = Array.isArray(data.historians_quotes) ? data.historians_quotes.map(q => `
-        <div style="background:#f5f3ff;border:1px solid #ede9fe;border-left:4px solid #7c3aed;border-radius:12px;padding:18px;margin-bottom:12px;position:relative;page-break-inside:avoid;font-family:sans-serif;">
-          <p style="color:#1e1b4b;font-size:14px;font-weight:800;line-height:1.6;margin:0;font-style:italic;">"${escHtml(q)}"</p>
-        </div>
-      `).join('') : '';
-
-      const cheatHtml = Array.isArray(cheatArr) ? cheatArr.map(point => `
-        <div style="background:#fff1f2;border:1px solid #ffe4e6;border-left:4px solid #f43f5e;border-radius:12px;padding:16px;margin-bottom:12px;page-break-inside:avoid;font-family:sans-serif;">
-          <p style="color:#030712;font-size:14px;font-weight:800;line-height:1.6;margin:0;">${escHtml(point)}</p>
-        </div>
-      `).join('') : '';
-
-      const flashcardsHtml = Array.isArray(data.flashcards) ? data.flashcards.map((card, idx) => `
-        <div style="display:flex;gap:12px;margin-bottom:14px;page-break-inside:avoid;font-family:sans-serif;">
-          <div style="flex:1;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;">
-            <span style="font-size:9px;font-weight:900;color:#64748b;letter-spacing:0.1em;display:block;margin-bottom:4px;">Q${String(idx+1).padStart(2,'0')}</span>
-            <p style="font-size:13px;font-weight:800;color:#0f172a;margin:0;">${escHtml(card.question)}</p>
-          </div>
-          <div style="flex:1;background:#faf5ff;border:1px solid #e9d5ff;border-radius:12px;padding:14px;">
-            <span style="font-size:9px;font-weight:900;color:#7c3aed;letter-spacing:0.1em;display:block;margin-bottom:4px;">ANSWER</span>
-            <p style="font-size:13px;font-weight:800;color:#1e1b4b;margin:0;">${escHtml(card.answer)}</p>
-          </div>
-        </div>
-      `).join('') : '';
-
-      const sectionHeader = (title, color) =>
-        `<div style="border-bottom:2px solid ${color};padding-bottom:6px;margin-top:32px;margin-bottom:16px;page-break-after:avoid;font-family:sans-serif;">
-          <h2 style="font-size:18px;font-weight:900;color:#0f172a;margin:0;text-transform:uppercase;letter-spacing:0.02em;">${title}</h2>
-        </div>`;
-
-      const fullHtml = `<html><head><meta charset="utf-8"/><title>Report</title>
-        <style>
-          body { background:#fff; color:#0f172a; padding:36px; font-family:system-ui,sans-serif; }
-          .section { page-break-inside:auto; }
-          @media print { body { padding:10px; } .section { page-break-before:always; } .section:first-of-type { page-break-before:avoid; } }
-        </style></head><body>
-        <div style="padding-bottom:16px;border-bottom:2px solid #10b981;margin-bottom:30px;font-family:sans-serif;">
-          <h1 style="font-size:26px;font-weight:900;margin:0;">Pagiverse</h1>
-          <p style="font-size:11px;font-weight:700;color:#4b5563;text-transform:uppercase;letter-spacing:0.1em;margin-top:2px;">Full Factual Extraction Dossier</p>
-        </div>
-        ${summaryHtml ? `<div class="section">${sectionHeader('Page Summaries Document Matrix', '#10b981')}${summaryHtml}</div>` : ''}
-        ${keyPointsHtml ? `<div class="section">${sectionHeader('Deep Insights Core Matrix', '#0284c7')}${keyPointsHtml}</div>` : ''}
-        ${timelineHtml ? `<div class="section">${sectionHeader(dynamicTab3Title, '#d97706')}${timelineHtml}</div>` : ''}
-        ${quotesHtml ? `<div class="section">${sectionHeader(dynamicTab4Title, '#7c3aed')}${quotesHtml}</div>` : ''}
-        ${cheatHtml ? `<div class="section">${sectionHeader('Exam High-Weightage Cheat-Sheet', '#f43f5e')}${cheatHtml}</div>` : ''}
-        ${flashcardsHtml ? `<div class="section">${sectionHeader('Active Revision Flashcards', '#6b21a8')}${flashcardsHtml}</div>` : ''}
-        </body></html>`;
-
-      const printWin = window.open('', '_blank');
-      if (printWin) {
-        printWin.document.write(fullHtml);
-        printWin.document.close();
-        printWin.focus();
-        setTimeout(() => {
-          printWin.print();
-          setDownloadingPdf(false);
-        }, 600);
-      } else {
-        alert("Popup blocker enabled! Please allow popups for this site to print PDF.");
-        setDownloadingPdf(false);
-      }
+      downloadAnalyticsReport(data, domainHeaders, activeFilename || file?.name || 'pagiverse-report');
     } catch (err) {
-      console.error("PDF Compiling error: ", err);
-      alert("Error generating report. Check console formatting.");
+      console.error('PDF Compiling error: ', err);
+      setErrorMessage('Error generating downloadable report. Please try again.');
+    } finally {
       setDownloadingPdf(false);
     }
   };
 
-  const renderSummaryBlocks = () => {
-    if (!data?.summary)
-      return <div className="text-xs font-bold text-slate-400 py-10 text-center tracking-wide">No summary datasets unallocated.</div>;
+  const handleCopyText = async (text, targetKey) => {
+    if (!text) return;
+    let copied = false;
 
-    const pageMap = buildSummaryMap(data.summary);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        // Fall through to execCommand fallback (required in restricted iframes)
+      }
+    }
+
+    if (!copied) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setErrorMessage('');
+      setCopiedTarget(targetKey);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedTarget(''), 2000);
+    } else {
+      setErrorMessage('Unable to copy to clipboard in this browser context.');
+    }
+  };
+
+  const handleCopyActiveSection = () => {
+    const markdown = formatSectionAsMarkdown(
+      activeTab,
+      filteredData,
+      domainHeaders,
+      activeFilename,
+    );
+    handleCopyText(markdown, `section:${activeTab}`);
+  };
+
+  const handleExportAnkiCsv = () => {
+    const cards = filteredData?.flashcards || [];
+    if (cards.length === 0) return;
+    exportFlashcardsAnkiCsv(cards, activeFilename || file?.name || 'pagiverse-flashcards');
+  };
+
+  const handleExportFullMarkdown = () => {
+    if (!data) return;
+    exportFullStudyKitMarkdown(data, domainHeaders, activeFilename || file?.name || 'pagiverse-study-kit');
+  };
+
+  const activeMatchCount = useMemo(() => {
+    if (!filteredData) return 0;
+    switch (activeTab) {
+      case 'summary':
+        return Object.values(filteredData.summaryMap || {}).reduce((acc, arr) => acc + arr.length, 0);
+      case 'mind_map':
+        return countMindMapNodes(filteredData.mind_map);
+      case 'key_points':
+        return filteredData.key_points.length;
+      case 'glossary':
+        return filteredData.glossary.length;
+      case 'timeline':
+        return filteredData.timeline_dates.length;
+      case 'quotes':
+        return filteredData.historians_quotes.length;
+      case 'cheat_sheet':
+        return filteredData.cheat_sheet.length;
+      case 'flashcards':
+        return filteredData.flashcards.length;
+      case 'quiz':
+        return filteredData.practice_questions.length;
+      default:
+        return 0;
+    }
+  }, [activeTab, filteredData]);
+
+  const renderSummaryBlocks = () => {
+    const pageMap = filteredData?.summaryMap || {};
+    const headers = Object.keys(pageMap).filter((h) => pageMap[h]?.length > 0);
+
+    if (headers.length === 0) {
+      return (
+        <div className="text-xs font-semibold text-slate-400 py-10 text-center tracking-wide">
+          {searchQuery
+            ? `No page summaries matched "${searchQuery}".`
+            : 'No summary datasets available for this document.'}
+        </div>
+      );
+    }
+
     const badgeColors = [
       'bg-emerald-100 border-emerald-300 text-emerald-800',
       'bg-teal-100 border-teal-300 text-teal-800',
@@ -458,18 +508,58 @@ export default function Dashboard() {
 
     return (
       <div className="space-y-6">
-        {Object.keys(pageMap).map((header, index) => {
-          if (pageMap[header].length === 0) return null;
-          const flatTextSummary = pageMap[header].join(' ').replace(/\s+/g, ' ').trim();
+        {headers.map((header, index) => {
+          const bullets = pageMap[header];
+          const cardMarkdown = `### ${header}\n${bullets.map((b) => `- ${b}`).join('\n')}`;
+          const copyKey = `summary:${header}`;
+          const isCopied = copiedTarget === copyKey;
+
+          const isReviewed = activeDocProgress.reviewedPages.includes(header);
+
           return (
-            <div key={index} className="space-y-3">
-              <span className={`inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.18em] px-4 py-2 rounded-xl border ${badgeColors[index % badgeColors.length]}`}>
-                <span className="opacity-70">✦</span> {header}
-              </span>
+            <div key={header} className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className={`inline-flex items-center gap-2 text-[10px] font-extrabold uppercase tracking-[0.18em] px-4 py-2 rounded-xl border ${badgeColors[index % badgeColors.length]}`}>
+                  <span className="opacity-70">✦</span> {header}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-pressed={isReviewed}
+                    aria-label={isReviewed ? `Mark ${header} as unreviewed` : `Mark ${header} as reviewed`}
+                    onClick={() => togglePageReviewed(activeDocKey, header)}
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition-colors cursor-pointer ${
+                      isReviewed
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                        : 'bg-white border-slate-200 text-slate-400 hover:text-emerald-700 hover:border-emerald-200'
+                    }`}
+                  >
+                    <CheckCircle2 size={13} />
+                    <span>{isReviewed ? 'Reviewed' : 'Mark Read'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Copy ${header} as Markdown`}
+                    onClick={() => handleCopyText(cardMarkdown, copyKey)}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-400 hover:text-emerald-700 px-2.5 py-1.5 rounded-lg hover:bg-emerald-50 transition-colors cursor-pointer"
+                  >
+                    {isCopied ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                    <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              </div>
               <div className="bg-white border border-slate-200 border-l-4 border-l-emerald-500 rounded-2xl p-6 shadow-sm">
-                <p className="text-slate-800 font-semibold text-sm md:text-[15px] leading-relaxed text-justify tracking-normal whitespace-normal">
-                  {flatTextSummary}
-                </p>
+                <ul className="space-y-2.5">
+                  {bullets.map((bullet, bIdx) => (
+                    <li
+                      key={bIdx}
+                      className="flex items-start gap-3 text-slate-700 font-medium text-[14.5px] leading-relaxed"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mt-2.5 shrink-0" />
+                      <span>{bullet}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
             </div>
           );
@@ -478,109 +568,147 @@ export default function Dashboard() {
     );
   };
 
-  const cheatSheetArray = data?.cheat_sheet?.length > 0 ? data.cheat_sheet : data?.key_points?.slice(0, 10) || [];
-
   const tabs = [
-    { key: 'summary',     icon: FileText,    label: 'Page Summaries',       sub: 'Granular index bounds',       pal: TAB_PALETTE.summary },
-    { key: 'key_points', icon: BookOpen,    label: 'Deep Insights Matrix', sub: 'Micro factual metrics',         pal: TAB_PALETTE.key_points },
-    { key: 'timeline',   icon: Calendar,    label: dynamicTab3Title,       sub: 'Chronology benchmarks',        pal: TAB_PALETTE.timeline },
-    { key: 'quotes',     icon: Layers,      label: dynamicTab4Title,       sub: 'Verbatim high weightage indices', pal: TAB_PALETTE.quotes },
-    { key: 'cheat_sheet',icon: Sparkles,    label: 'Exam Cheat-Sheet',     sub: 'Formula blocks compiler',       pal: TAB_PALETTE.cheat_sheet },
-    { key: 'flashcards', icon: HelpCircle,  label: 'Active Flashcards',    sub: 'Interactive testing matrix',    pal: TAB_PALETTE.flashcards },
+    { key: 'summary',     icon: FileText,       label: 'Page Summaries',       sub: 'Granular index bounds',    pal: TAB_PALETTE.summary },
+    { key: 'mind_map',    icon: Network,        label: 'Concept Mind Map',     sub: 'Interactive topic tree',   pal: TAB_PALETTE.mind_map },
+    { key: 'key_points',  icon: BookOpen,       label: 'Deep Insights Matrix', sub: 'Micro factual metrics',    pal: TAB_PALETTE.key_points },
+    { key: 'glossary',    icon: BookMarked,     label: 'Glossary & Formulas',  sub: 'Key terms & self-test',    pal: TAB_PALETTE.glossary },
+    { key: 'timeline',    icon: Calendar,       label: dynamicTab3Title,       sub: domainHeaders.tab3Sub,      pal: TAB_PALETTE.timeline },
+    { key: 'quotes',      icon: Layers,         label: dynamicTab4Title,       sub: domainHeaders.tab4Sub,      pal: TAB_PALETTE.quotes },
+    { key: 'cheat_sheet', icon: Sparkles,       label: 'Exam Cheat-Sheet',     sub: 'Formula blocks compiler',  pal: TAB_PALETTE.cheat_sheet },
+    { key: 'flashcards',  icon: HelpCircle,     label: 'Active Flashcards',    sub: 'Active-recall study deck', pal: TAB_PALETTE.flashcards },
+    { key: 'quiz',        icon: ClipboardCheck, label: 'Practice Quiz',        sub: 'Interactive MCQs & score', pal: TAB_PALETTE.quiz },
   ];
 
+  const activeTabMeta = tabs.find((t) => t.key === activeTab) || tabs[0];
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800 selection:bg-emerald-200 p-4 md:p-6" style={{ fontFamily: "'DM Sans', 'Outfit', system-ui, sans-serif" }}>
+    <div
+      className="min-h-screen bg-slate-50 text-slate-800 selection:bg-emerald-200 p-4 md:p-6 relative"
+      style={{ fontFamily: "'DM Sans', 'Outfit', system-ui, sans-serif" }}
+    >
+      {/* ── FULL-WINDOW DRAG-AND-DROP OVERLAY ── */}
+      {windowDragActive && (
+        <div
+          aria-live="assertive"
+          className="fixed inset-0 z-50 bg-emerald-950/30 backdrop-blur-[2px] flex items-center justify-center p-6 pointer-events-none"
+        >
+          <div className="bg-white border-2 border-dashed border-emerald-500 rounded-3xl px-10 py-10 shadow-2xl text-center space-y-3 max-w-md w-full">
+            <div className="w-14 h-14 bg-emerald-100 rounded-2xl flex items-center justify-center text-emerald-600 mx-auto">
+              <Upload size={26} />
+            </div>
+            <h2 className="text-base font-extrabold text-slate-900">Drop PDF Anywhere to Inspect</h2>
+            <p className="text-xs font-medium text-slate-500">
+              Instant client-side verification &amp; page estimate before uploading.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* ── NAVBAR ── */}
-      <header className="flex justify-between items-center bg-white border border-slate-200 rounded-2xl px-5 py-4 mb-6 shadow-sm">
-        <div className="flex items-center gap-3">
+      <header className="max-w-[1640px] mx-auto flex justify-between items-center gap-3 bg-white border border-slate-200 rounded-2xl px-4 sm:px-5 py-3.5 sm:py-4 mb-6 shadow-sm">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <button
+            type="button"
+            aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            aria-expanded={sidebarOpen}
             onClick={() => setSidebarOpen(!sidebarOpen)}
-            className="p-2 rounded-xl hover:bg-slate-100 text-slate-400 hover:text-emerald-600 transition-colors"
+            className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-50 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 text-slate-600 hover:text-emerald-700 text-xs font-bold transition-colors cursor-pointer shrink-0"
           >
-            {sidebarOpen ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}
+            {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+            <span className="hidden sm:inline">{sidebarOpen ? 'Hide Sidebar' : 'Show Sidebar'}</span>
           </button>
-          <div className="w-9 h-9 bg-gradient-to-tr from-emerald-400 to-teal-500 rounded-xl flex items-center justify-center shadow-md text-white">
+          <div className="w-9 h-9 bg-gradient-to-tr from-emerald-400 to-teal-500 rounded-xl flex items-center justify-center shadow-md text-white shrink-0">
             <Sparkles size={18} />
           </div>
-          <h1 className="text-[18px] font-black text-slate-900 tracking-tight">Pagiverse</h1>
+          <h1 className="text-[18px] font-black text-slate-900 tracking-tight truncate">Pagiverse</h1>
         </div>
         {data && (
-          <button
-            onClick={handleDownloadPdfReport}
-            disabled={downloadingPdf}
-            className="flex items-center gap-2 bg-gradient-to-r from-emerald-500 to-teal-500 text-white text-xs font-black px-5 py-2.5 rounded-xl shadow-md hover:shadow-emerald-400/30 hover:from-emerald-600 hover:to-teal-600 transition-all disabled:opacity-60 cursor-pointer active:scale-95"
-          >
-            <Download size={14} />
-            {downloadingPdf ? 'Compiling Report...' : 'Download PDF Report'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleExportFullMarkdown}
+              title="Export complete study kit with Mermaid mind map as Markdown"
+              className="hidden md:inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 hover:border-emerald-300 text-slate-700 hover:text-emerald-800 text-xs font-bold px-3.5 py-2.5 rounded-xl transition-all cursor-pointer whitespace-nowrap"
+            >
+              <FileDown size={14} />
+              <span>Export Study Kit (.md)</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadPdfReport}
+              disabled={downloadingPdf}
+              className="flex items-center gap-2 bg-gradient-to-r from-emerald-500 to-teal-500 text-white text-xs font-bold px-3.5 sm:px-5 py-2 sm:py-2.5 rounded-xl shadow-md hover:shadow-emerald-400/30 hover:from-emerald-600 hover:to-teal-600 transition-all disabled:opacity-60 cursor-pointer active:scale-95 whitespace-nowrap shrink-0"
+            >
+              <Download size={14} />
+              <span className="hidden sm:inline">{downloadingPdf ? 'Compiling Report...' : 'Download PDF Report'}</span>
+              <span className="sm:hidden">{downloadingPdf ? 'Compiling...' : 'PDF Report'}</span>
+            </button>
+          </div>
         )}
       </header>
 
-      {/* ── MAIN GRID ── */}
-      <div className={`max-w-[1640px] mx-auto grid gap-6 transition-all ${sidebarOpen ? 'grid-cols-1 lg:grid-cols-[300px_1fr]' : 'grid-cols-1'}`}>
+      {/* ── INLINE ERROR BANNER ── */}
+      {errorMessage && (
+        <div
+          role="alert"
+          className="max-w-[1640px] mx-auto mb-5 flex items-center justify-between gap-3 bg-rose-50 border border-rose-200 border-l-4 border-l-rose-500 text-rose-900 rounded-2xl px-5 py-3.5 shadow-sm"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <AlertCircle size={18} className="text-rose-500 shrink-0" />
+            <p className="text-xs font-semibold leading-snug">{errorMessage}</p>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss error message"
+            onClick={() => setErrorMessage('')}
+            className="p-1.5 rounded-lg text-rose-400 hover:text-rose-700 hover:bg-rose-100 transition-colors cursor-pointer shrink-0"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
+      {/* ── MAIN GRID ── */}
+      <main className={`max-w-[1640px] mx-auto grid gap-6 transition-all ${sidebarOpen ? 'grid-cols-1 lg:grid-cols-[300px_1fr]' : 'grid-cols-1'}`}>
         {/* ── LEFT SIDEBAR ── */}
         {sidebarOpen && (
-          <div className="flex flex-col gap-5">
-
-            {/* UPLOAD ZONE */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-              <h3 className="text-[11px] font-black text-slate-500 uppercase tracking-[0.15em] mb-4 flex items-center gap-2">
-                <Upload size={13} className="text-emerald-500" /> Feed Core Document PDF
-              </h3>
-              <div
-                className={`border-2 border-dashed rounded-xl p-5 text-center cursor-pointer transition-all flex flex-col items-center justify-center min-h-[148px] ${
-                  dragActive ? 'border-emerald-500 bg-emerald-50' : 'border-slate-200 bg-slate-50/60 hover:border-emerald-400 hover:bg-emerald-50/40'
-                }`}
-                onDragEnter={handleDrag} onDragOver={handleDrag} onDragLeave={handleDrag} onDrop={handleDrop}
-                onClick={() => fileInputRef.current.click()}
-              >
-                <input ref={fileInputRef} type="file" className="hidden" accept=".pdf" onChange={handleFileChange} />
-                {file ? (
-                  <div className="space-y-2 w-full">
-                    <div className="w-10 h-10 bg-emerald-100 rounded-xl flex items-center justify-center mx-auto">
-                      <FileText size={20} className="text-emerald-600" />
-                    </div>
-                    <p className="text-xs font-black text-slate-800 truncate px-2">{file.name}</p>
-                    <p className="text-[10px] font-semibold text-slate-400">{(file.size / (1024 * 1024)).toFixed(2)} MB</p>
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    <div className="w-10 h-10 bg-slate-100 rounded-xl flex items-center justify-center mx-auto">
-                      <Upload size={18} className="text-slate-400" />
-                    </div>
-                    <p className="text-[11px] font-bold text-slate-500 leading-snug">Drag & drop or click<br/>to choose PDF</p>
-                  </div>
-                )}
-              </div>
-              {file && !loading && (
-                <button
-                  onClick={handleUpload}
-                  className="w-full mt-3 bg-gradient-to-r from-emerald-500 to-teal-500 text-white font-black py-2.5 rounded-xl shadow hover:shadow-emerald-400/30 flex items-center justify-center gap-2 text-xs transition-all hover:from-emerald-600 hover:to-teal-600 active:scale-[0.98]"
-                >
-                  Initialize Deep AI Processing <ArrowRight size={13} />
-                </button>
-              )}
-            </div>
+          <aside className={`flex flex-col gap-5 ${!data && !loading ? 'order-2 lg:order-1' : ''}`}>
+            {/* COMPACT SIDEBAR UPLOAD ZONE (shown once a document is active or processing) */}
+            {(data || loading) && (
+              <PdfUploadCard
+                variant="compact"
+                file={file}
+                preflight={preflight}
+                inspecting={inspectingFile}
+                loading={loading}
+                inlineError={uploadInlineError}
+                onSelectFile={handleSelectFile}
+                onClearFile={handleClearFile}
+                onSubmitUpload={handleUpload}
+                onLoadSample={loadSampleKit}
+              />
+            )}
 
             {/* COLLAPSIBLE NAV LIST SLIDER */}
             {data && (
-              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+              <nav aria-label="Analytics sections" className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
                 <button
+                  type="button"
+                  aria-expanded={!navCollapsed}
                   onClick={() => setNavCollapsed(!navCollapsed)}
-                  className="w-full flex items-center justify-between px-5 py-3.5 text-[11px] font-black text-slate-500 uppercase tracking-[0.15em] hover:bg-slate-50 transition-colors"
+                  className="w-full flex items-center justify-between px-5 py-3.5 text-[11px] font-extrabold text-slate-500 uppercase tracking-[0.15em] hover:bg-slate-50 transition-colors cursor-pointer"
                 >
                   <span>Navigation Views</span>
                   {navCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
                 </button>
                 {!navCollapsed && (
-                  <div className="px-3 pb-3 space-y-1.5 border-t border-slate-100">
+                  <div className="px-3 pb-3 space-y-1.5 border-t border-slate-100 pt-2">
                     {tabs.map(({ key, icon: Icon, label, sub, pal }) => {
                       const isActive = activeTab === key;
                       return (
                         <button
+                          type="button"
                           key={key}
                           onClick={() => {
                             setActiveTab(key);
@@ -588,179 +716,417 @@ export default function Dashboard() {
                               resultsRef.current.scrollIntoView({ behavior: 'smooth' });
                             }
                           }}
-                          className={`w-full text-left px-3.5 py-3 rounded-xl border transition-all flex items-center justify-between group ${
+                          className={`w-full text-left px-3.5 py-3 rounded-xl border transition-all flex items-center justify-between group cursor-pointer ${
                             isActive
-                              ? `${pal.bg} ${pal.border} shadow-sm font-black`
+                              ? `${pal.bg} ${pal.border} shadow-sm`
                               : 'bg-slate-50/50 border-transparent hover:bg-slate-50 hover:border-slate-200'
                           }`}
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <Icon size={14} className={isActive ? pal.label : 'text-slate-400'} />
                             <div className="truncate">
-                              <p className={`text-[11px] font-black tracking-tight truncate leading-tight ${isActive ? 'text-slate-900 font-black' : 'text-slate-600'}`}>{label}</p>
-                              <p className={`text-[9px] font-semibold truncate leading-tight mt-0.5 ${isActive ? 'text-slate-500' : 'text-slate-300'}`}>{sub}</p>
+                              <p className={`text-[11px] font-bold tracking-tight truncate leading-tight ${isActive ? 'text-slate-900' : 'text-slate-600'}`}>{label}</p>
+                              <p className={`text-[10px] font-medium truncate leading-tight mt-0.5 ${isActive ? 'text-slate-500' : 'text-slate-400'}`}>{sub}</p>
                             </div>
                           </div>
-                          {key === 'flashcards' ? (
-                            <span className={`text-[9px] font-black px-2 py-0.5 rounded-full shrink-0 ml-1 ${pal.badge}`}>
-                              {data.flashcards?.length || 0}
+                          {key === 'mind_map' ? (
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ml-1 ${pal.badge}`}>
+                              {data.mind_map?.branches?.length ?? 0}
+                            </span>
+                          ) : key === 'glossary' ? (
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ml-1 ${pal.badge}`}>
+                              {filteredData?.glossary?.length ?? data.glossary?.length ?? 0}
+                            </span>
+                          ) : key === 'flashcards' ? (
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ml-1 ${pal.badge}`}>
+                              {filteredData?.flashcards?.length ?? data.flashcards?.length ?? 0}
+                            </span>
+                          ) : key === 'quiz' ? (
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ml-1 ${pal.badge}`}>
+                              {filteredData?.practice_questions?.length ?? data.practice_questions?.length ?? 0}
                             </span>
                           ) : (
-                            <ChevronRight size={11} className={`shrink-0 transition-transform ${isActive ? pal.label : 'text-slate-200'} group-hover:translate-x-0.5`} />
+                            <ChevronRight size={11} className={`shrink-0 transition-transform ${isActive ? pal.label : 'text-slate-300'} group-hover:translate-x-0.5`} />
                           )}
                         </button>
                       );
                     })}
                   </div>
                 )}
-              </div>
+              </nav>
             )}
 
             {/* ANALYSIS ARCHIVE REPOSITORY */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-              <div className="flex justify-between items-center mb-3">
-                <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.15em] flex items-center gap-1.5">
-                  <History size={11} /> 📚 ANALYSIS ARCHIVE REPOSITORY
-                </h3>
-                {historyList.length > 0 && (
-                  <button
-                    onClick={clearAllHistory}
-                    className="text-[10px] text-rose-500 hover:text-rose-700 font-black flex items-center gap-0.5 px-2 py-1 rounded-lg hover:bg-rose-50 transition-colors"
-                  >
-                    <Trash2 size={11} /> Clear
-                  </button>
-                )}
-              </div>
-              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5" style={{ scrollbarWidth: 'none' }}>
-                {historyList.length === 0 ? (
-                  <p className="text-[11px] text-slate-400 font-medium text-center py-5">No archive elements synced.</p>
-                ) : (
-                  historyList.map((item) => (
-                    <div
-                      key={item.id}
-                      onClick={() => poolSampleSnapshot(item)}
-                      className="group flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-100 hover:border-emerald-300 hover:bg-emerald-50/50 transition-all cursor-pointer"
-                    >
-                      <span className="text-[11px] font-bold text-slate-600 truncate max-w-[80%]">📄 {item.filename}</span>
-                      <button
-                        onClick={(e) => deleteHistoryItem(item.id, e)}
-                        className="p-1 text-slate-300 hover:text-rose-500 bg-white rounded-lg opacity-0 group-hover:opacity-100 transition-all border border-slate-100 shadow-sm"
-                      >
-                        <X size={11} />
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </div>
+            <ArchiveSidebar
+              historyList={historyList}
+              activeDocId={activeDocId}
+              isSampleKit={isSampleKit}
+              allProgress={allProgress}
+              confirmClearHistory={confirmClearHistory}
+              onLoadItem={loadArchiveItem}
+              onDeleteItem={deleteHistoryItem}
+              onClearAll={clearAllHistory}
+              onCancelClear={() => setConfirmClearHistory(false)}
+              onOpenFirstSample={() => loadSampleKit(SAMPLE_STUDY_KITS[0])}
+            />
+          </aside>
         )}
 
-        {/* ── LOADING PANEL ── */}
+        {/* ── LIVE SSE PROGRESS STEPPER ── */}
         {loading && (
-          <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center shadow-sm space-y-6">
-            <div className="max-w-sm mx-auto space-y-2">
-              <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
-                <div
-                  className="bg-gradient-to-r from-emerald-500 to-teal-500 h-full transition-all duration-500 ease-out"
-                  style={{ width: `${uploadProgress}%` }}
-                />
-              </div>
-              <span className="text-[11px] font-black text-slate-400 tracking-wider">{Math.round(uploadProgress)}% COMPILED</span>
-            </div>
-            <div className="w-11 h-11 border-[3px] border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
-            <div>
-              <h3 className="text-base font-black text-slate-800 tracking-tight">Analyzing Document Vector Architecture</h3>
-              <p className="text-[11px] font-bold text-emerald-600 mt-2 max-w-xs mx-auto leading-relaxed">
-                ◎ {stages[loadingStage]}
-              </p>
-            </div>
+          <ProgressStepper
+            progressState={progressState}
+            filename={activeFilename || file?.name || ''}
+            onCancel={handleCancelAnalysis}
+          />
+        )}
+
+        {/* ── INTERACTIVE FIRST-LOAD LAUNCHPAD ── */}
+        {!data && !loading && (
+          <div className="order-1 lg:order-2 min-w-0">
+            <WelcomeWorkspace
+              file={file}
+              preflight={preflight}
+              inspecting={inspectingFile}
+              loading={loading}
+              inlineError={uploadInlineError}
+              onSelectFile={handleSelectFile}
+              onClearFile={handleClearFile}
+              onSubmitUpload={handleUpload}
+              onLoadSample={loadSampleKit}
+            />
           </div>
         )}
 
         {/* ── RESULTS PANEL ── */}
-        {data && !loading && (
+        {data && filteredData && !loading && (
           <div ref={resultsRef} className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm flex-1">
-            <div className="p-6 md:p-8 space-y-10 bg-white">
+            {/* SAMPLE KIT BANNER */}
+            {isSampleKit && (
+              <div className="bg-emerald-50/80 border-b border-emerald-200/80 px-5 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-[0.14em] bg-emerald-600 text-white px-2.5 py-0.5 rounded-full">
+                    <Sparkles size={10} /> Sample Study Kit
+                  </span>
+                  <span className="font-medium text-emerald-900">
+                    Exploring interactive demo data — progress saves automatically.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSwitchToUpload}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-800 hover:text-emerald-950 bg-white border border-emerald-300 hover:border-emerald-400 px-3 py-1 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Upload size={12} /> Upload Your Own PDF
+                </button>
+              </div>
+            )}
 
+            {/* RESULTS UTILITY TOOLBAR */}
+            <div className="border-b border-slate-100 px-5 sm:px-8 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/40">
+              <div className="min-w-0">
+                <h2 className="text-sm font-extrabold text-slate-900 tracking-tight truncate">
+                  {activeTabMeta.label}
+                </h2>
+                {activeFilename && (
+                  <p className="text-[11px] font-medium text-slate-400 truncate mt-0.5">
+                    {activeFilename}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Search / Filter input */}
+                <div className="relative flex-1 sm:flex-initial sm:w-56">
+                  <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                  <input
+                    type="search"
+                    aria-label="Search study notes"
+                    value={searchQuery}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
+                      if (activeTopicFilter && e.target.value !== activeTopicFilter) {
+                        setActiveTopicFilter('');
+                      }
+                    }}
+                    placeholder="Filter study notes..."
+                    className="w-full pl-8 pr-7 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-xl text-slate-700 placeholder:text-slate-400 focus:outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100 transition-all"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      aria-label="Clear search filter"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setActiveTopicFilter('');
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+
+                {searchQuery && (
+                  <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg whitespace-nowrap">
+                    {activeMatchCount} {activeMatchCount === 1 ? 'match' : 'matches'}
+                  </span>
+                )}
+
+                {/* Copy active tab as Markdown */}
+                <button
+                  type="button"
+                  onClick={handleCopyActiveSection}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-emerald-700 bg-white border border-slate-200 hover:border-emerald-300 hover:bg-emerald-50/50 px-3 py-1.5 rounded-xl transition-all cursor-pointer whitespace-nowrap"
+                >
+                  {copiedTarget === `section:${activeTab}` ? (
+                    <>
+                      <Check size={13} className="text-emerald-600" />
+                      <span className="text-emerald-700">Copied MD</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={13} />
+                      <span>Copy Markdown</span>
+                    </>
+                  )}
+                </button>
+
+                {/* Anki CSV export when viewing flashcards */}
+                {activeTab === 'flashcards' && filteredData.flashcards.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleExportAnkiCsv}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-purple-700 bg-purple-50 border border-purple-200 hover:bg-purple-100 px-3 py-1.5 rounded-xl transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    <FileSpreadsheet size={13} />
+                    <span>Export Anki CSV</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* ACTIVE TOPIC FILTER BANNER (from Mind Map 1-click jump) */}
+            {activeTopicFilter && (
+              <div className="border-b border-cyan-200/80 bg-cyan-50/70 px-5 sm:px-8 py-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-cyan-950 min-w-0">
+                  <Filter size={13} className="text-cyan-700 shrink-0" />
+                  <span className="font-medium truncate">
+                    Filtered by mind map topic: <strong className="font-extrabold">{activeTopicFilter}</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClearTopicFilter}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-cyan-900 bg-white hover:bg-cyan-100 border border-cyan-300 px-2.5 py-1 rounded-lg transition-colors cursor-pointer shrink-0"
+                >
+                  <X size={12} /> Clear Topic Filter
+                </button>
+              </div>
+            )}
+
+            {/* STUDY READINESS STRIP */}
+            <div className="border-b border-slate-100 px-5 sm:px-8 py-2.5 bg-white flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-semibold text-slate-600">
+                <div className="flex items-center gap-2">
+                  <span className="font-extrabold text-slate-800">Study Readiness</span>
+                  <div className="w-20 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-emerald-500 to-teal-500 rounded-full transition-all duration-300"
+                      style={{ width: `${readiness.readinessPct}%` }}
+                    />
+                  </div>
+                  <span className="font-extrabold text-emerald-700 tabular-nums">
+                    {readiness.readinessPct}%
+                  </span>
+                </div>
+
+                <span className="text-slate-200 hidden sm:inline">|</span>
+                <span className="tabular-nums">
+                  Pages <strong className="text-slate-800">{readiness.pagesReviewed}/{readiness.totalPages}</strong>
+                </span>
+                <span className="tabular-nums">
+                  Flashcards <strong className="text-purple-700">{readiness.flashcardsMastered}/{readiness.totalFlashcards}</strong>
+                </span>
+                {readiness.totalQuiz > 0 && (
+                  <span className="tabular-nums">
+                    Quiz Best{' '}
+                    <strong className="text-teal-700">
+                      {readiness.bestQuizScore !== null
+                        ? `${readiness.bestQuizScore}%`
+                        : readiness.quizAnswered > 0
+                          ? `${readiness.quizAccuracy}%`
+                          : '—'}
+                    </strong>
+                  </span>
+                )}
+              </div>
+
+              {readiness.totalWeakSpots > 0 && (
+                <button
+                  type="button"
+                  onClick={handleReviewWeakSpots}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 px-3 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Target size={12} />
+                  Review Weak Spots ({readiness.totalWeakSpots})
+                </button>
+              )}
+            </div>
+
+            <div className="p-6 md:p-8 space-y-8 bg-white">
               {/* PAGE SUMMARIES */}
               {activeTab === 'summary' && (
-                <section className="space-y-6 animate-fadeIn">
+                <section key="summary" className="space-y-6 animate-fadeIn">
                   {renderSummaryBlocks()}
                 </section>
               )}
 
+              {/* INTERACTIVE CONCEPT MIND MAP */}
+              {activeTab === 'mind_map' && (
+                <section key="mind_map" className="animate-fadeIn">
+                  <MindMapViewer
+                    key={activeDocKey || 'mindmap'}
+                    mindMap={filteredData.mind_map}
+                    searchQuery={searchQuery}
+                    visitedNodes={activeDocProgress.visitedNodes}
+                    onVisitNode={(nodeId) => markNodeVisited(activeDocKey, nodeId)}
+                    onJumpToTopic={handleJumpToTopic}
+                    sourceFilename={activeFilename || file?.name || 'pagiverse-mindmap'}
+                  />
+                </section>
+              )}
+
               {/* DEEP INSIGHTS MATRIX */}
-              {activeTab === 'key_points' && data.key_points && data.key_points.length > 0 && (
-                <section className="space-y-4 animate-fadeIn">
-                  <div className="grid grid-cols-1 gap-3">
-                    {data.key_points.map((item, idx) => (
-                      <div key={idx} className="flex gap-4 p-4 bg-sky-50 border border-sky-200 border-l-4 border-l-sky-500 rounded-2xl">
-                        <span className="text-[11px] font-black text-sky-400 mt-0.5 shrink-0 w-6 text-right">{String(idx + 1).padStart(2, '0')}.</span>
-                        <p className="text-[14px] font-black text-slate-900 leading-relaxed">{item}</p>
-                      </div>
-                    ))}
-                  </div>
+              {activeTab === 'key_points' && (
+                <section key="key_points" className="space-y-4 animate-fadeIn">
+                  {filteredData.key_points.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-3">
+                      {filteredData.key_points.map((item, idx) => (
+                        <div key={idx} className="flex gap-4 p-4 bg-sky-50/80 border border-sky-200 border-l-4 border-l-sky-500 rounded-2xl">
+                          <span className="text-xs font-extrabold text-sky-600 mt-0.5 shrink-0 w-6 text-right">
+                            {String(idx + 1).padStart(2, '0')}.
+                          </span>
+                          <p className="text-[14.5px] font-medium text-slate-800 leading-relaxed">{item}</p>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs font-semibold text-slate-400 py-10 text-center">
+                      {searchQuery ? `No deep insights matched "${searchQuery}".` : 'No deep insights extracted for this document.'}
+                    </p>
+                  )}
+                </section>
+              )}
+
+              {/* GLOSSARY & FORMULAS */}
+              {activeTab === 'glossary' && (
+                <section key="glossary" className="animate-fadeIn">
+                  <GlossaryPanel
+                    key={activeDocKey || 'glossary'}
+                    items={filteredData.glossary}
+                    searchQuery={searchQuery}
+                    onCopyText={handleCopyText}
+                    copiedTarget={copiedTarget}
+                  />
                 </section>
               )}
 
               {/* TIMELINE */}
-              {activeTab === 'timeline' && data.timeline_dates && data.timeline_dates.length > 0 && (
-                <section className="space-y-4 animate-fadeIn">
-                  <div className="border-l-2 border-amber-300 pl-5 ml-2 space-y-3 relative">
-                    {data.timeline_dates.map((dateEvent, idx) => (
-                      <div key={idx} className="relative p-4 bg-amber-50 border border-amber-200 border-l-4 border-l-amber-400 rounded-xl shadow-sm">
-                        <div className="absolute -left-[29px] top-4 w-3 h-3 rounded-full bg-amber-400 border-2 border-white shadow-sm" />
-                        <p className="text-[14px] font-black text-amber-950 leading-relaxed">{dateEvent}</p>
-                      </div>
-                    ))}
-                  </div>
+              {activeTab === 'timeline' && (
+                <section key="timeline" className="space-y-4 animate-fadeIn">
+                  {filteredData.timeline_dates.length > 0 ? (
+                    <div className="border-l-2 border-amber-300 pl-5 ml-2 space-y-3 relative">
+                      {filteredData.timeline_dates.map((dateEvent, idx) => (
+                        <div key={idx} className="relative p-4 bg-amber-50/80 border border-amber-200 border-l-4 border-l-amber-400 rounded-xl shadow-sm">
+                          <div className="absolute -left-[29px] top-4 w-3 h-3 rounded-full bg-amber-400 border-2 border-white shadow-sm" />
+                          <p className="text-[14.5px] font-medium text-amber-950 leading-relaxed">{dateEvent}</p>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs font-semibold text-slate-400 py-10 text-center">
+                      {searchQuery ? `No timeline entries matched "${searchQuery}".` : 'No chronological dates or milestones extracted for this document.'}
+                    </p>
+                  )}
                 </section>
               )}
 
               {/* QUOTES / LAWS / ACTS */}
-              {activeTab === 'quotes' && data.historians_quotes && data.historians_quotes.length > 0 && (
-                <section className="space-y-4 animate-fadeIn">
-                  <div className="grid grid-cols-1 gap-4">
-                    {data.historians_quotes.map((quoteText, idx) => (
-                      <div key={idx} className="relative p-5 bg-indigo-50 border border-indigo-200 border-l-4 border-l-indigo-500 rounded-2xl">
-                        <span className="absolute right-4 top-2 text-5xl font-serif text-indigo-200 select-none leading-none">"</span>
-                        <p className="text-[14px] font-black text-indigo-950 leading-relaxed pr-8">{quoteText}</p>
-                      </div>
-                    ))}
-                  </div>
+              {activeTab === 'quotes' && (
+                <section key="quotes" className="space-y-4 animate-fadeIn">
+                  {filteredData.historians_quotes.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-4">
+                      {filteredData.historians_quotes.map((quoteText, idx) => (
+                        <div key={idx} className="relative p-5 bg-indigo-50/80 border border-indigo-200 border-l-4 border-l-indigo-500 rounded-2xl">
+                          <span className="absolute right-4 top-2 text-5xl font-serif text-indigo-200 select-none leading-none">&ldquo;</span>
+                          <p className="text-[14.5px] font-medium text-indigo-950 leading-relaxed pr-8">{quoteText}</p>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs font-semibold text-slate-400 py-10 text-center">
+                      {searchQuery ? `No quotes or rules matched "${searchQuery}".` : 'No quotes, laws, or acts extracted for this document.'}
+                    </p>
+                  )}
                 </section>
               )}
 
               {/* CHEAT SHEET */}
-              {activeTab === 'cheat_sheet' && cheatSheetArray.length > 0 && (
-                <section className="space-y-4 animate-fadeIn">
-                  <div className="grid grid-cols-1 gap-3">
-                    {cheatSheetArray.map((point, idx) => (
-                      <div key={idx} className="flex gap-3 p-4 bg-rose-50 border border-rose-200 border-l-4 border-l-rose-500 rounded-2xl items-start">
-                        <span className="w-2 h-2 rounded-full bg-rose-500 mt-1.5 shrink-0" />
-                        <p className="text-[14px] font-black text-rose-950 leading-relaxed">{point}</p>
-                      </div>
-                    ))}
-                  </div>
+              {activeTab === 'cheat_sheet' && (
+                <section key="cheat_sheet" className="space-y-4 animate-fadeIn">
+                  {filteredData.cheat_sheet.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-3">
+                      {filteredData.cheat_sheet.map((point, idx) => (
+                        <div key={idx} className="flex gap-3 p-4 bg-rose-50/80 border border-rose-200 border-l-4 border-l-rose-500 rounded-2xl items-start">
+                          <span className="w-2 h-2 rounded-full bg-rose-500 mt-2 shrink-0" />
+                          <p className="text-[14.5px] font-medium text-rose-950 leading-relaxed">{point}</p>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs font-semibold text-slate-400 py-10 text-center">
+                      {searchQuery ? `No cheat-sheet entries matched "${searchQuery}".` : 'No cheat-sheet items extracted for this document.'}
+                    </p>
+                  )}
                 </section>
               )}
 
               {/* FLASHCARDS */}
-              {activeTab === 'flashcards' && data.flashcards && data.flashcards.length > 0 && (
-                <section className="space-y-5 animate-fadeIn">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                    {data.flashcards.map((cardItem, idx) => (
-                      <Flashcard key={idx} index={idx} question={cardItem.question} answer={cardItem.answer} />
-                    ))}
-                  </div>
+              {activeTab === 'flashcards' && (
+                <section key="flashcards" className="animate-fadeIn">
+                  <FlashcardDeck
+                    key={`${activeDocKey || 'deck'}-${weakFocusConfig.nonce}`}
+                    cards={filteredData.flashcards}
+                    searchQuery={searchQuery}
+                    persistedRatings={activeDocProgress.flashcardRatings}
+                    onRateCard={(cardKey, level) => setFlashcardRating(activeDocKey, cardKey, level)}
+                    onResetRatings={() => resetFlashcardProgress(activeDocKey)}
+                    initialUnmasteredOnly={weakFocusConfig.unmasteredCards}
+                  />
                 </section>
               )}
 
+              {/* PRACTICE QUIZ */}
+              {activeTab === 'quiz' && (
+                <section key="quiz" className="animate-fadeIn">
+                  <PracticeQuiz
+                    key={`${activeDocKey || 'quiz'}-${weakFocusConfig.nonce}`}
+                    questions={filteredData.practice_questions}
+                    searchQuery={searchQuery}
+                    persistedAnswers={activeDocProgress.quizAnswers}
+                    onSelectAnswer={(qId, optIdx, accuracyIfComplete) =>
+                      setQuizAnswer(activeDocKey, qId, optIdx, accuracyIfComplete)
+                    }
+                    onClearAnswers={(keys) => clearQuizAnswers(activeDocKey, keys)}
+                    initialMissedKeys={weakFocusConfig.missedQuizKeys}
+                  />
+                </section>
+              )}
             </div>
           </div>
         )}
-      </div>
+      </main>
     </div>
   );
 }
