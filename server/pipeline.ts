@@ -653,6 +653,65 @@ export function resolveApiKeys(env: Record<string, string | undefined>): string[
 
 export const DEFAULT_PRIMARY_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
+export const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
+
+export function resolveGroqApiKeys(env: Record<string, string | undefined>): string[] {
+  const commaKeys =
+    typeof env.GROQ_API_KEYS === 'string' && env.GROQ_API_KEYS.trim()
+      ? env.GROQ_API_KEYS.split(',')
+      : [];
+
+  const candidates = [
+    env.GROQ_API_KEY,
+    env.GROQ_API_KEY_PRIMARY,
+    env.GROQ_API_KEY_SECONDARY,
+    ...commaKeys,
+  ];
+
+  const activeKeys: string[] = [];
+  for (const raw of candidates) {
+    const key = raw?.trim();
+    if (key && !key.startsWith('your_') && !activeKeys.includes(key)) {
+      activeKeys.push(key);
+    }
+  }
+  return activeKeys;
+}
+
+export function resolveGroqModelChain(env: Record<string, string | undefined>): string[] {
+  const primary = String(env.GROQ_MODEL || '').trim() || DEFAULT_GROQ_MODEL;
+  const fallback = String(env.GROQ_FALLBACK_MODEL || '').trim();
+  const chain: string[] = [];
+  if (primary) chain.push(primary);
+  if (fallback && !chain.includes(fallback)) {
+    chain.push(fallback);
+  }
+  return chain;
+}
+
+/**
+ * Extracts a clean JSON object string from a model response, stripping optional
+ * Markdown code fences or leading/trailing commentary.
+ */
+export function extractJsonObjectString(rawText: string): string {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return '';
+
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  if (candidate.startsWith('{') && candidate.endsWith('}')) {
+    return candidate;
+  }
+
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return candidate.slice(firstBrace, lastBrace + 1).trim();
+  }
+
+  return candidate;
+}
 
 export interface DiscoveredModelEntry {
   name?: string;
@@ -892,16 +951,18 @@ export interface ClassifiedGeminiError {
 
 /**
  * Strips API key patterns, auth headers, query tokens, and any configured server
- * Gemini API keys from error text before logging or returning messages to clients.
+ * Gemini/Groq API keys from error text before logging or returning messages to clients.
  */
 export function sanitizeErrorMessage(raw: string, extraSecrets?: string[]): string {
   let sanitized = String(raw || '')
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/gsk_[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
     .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
     .replace(/(x-goog-api-key\s*[:=]\s*)[^\s,"'&]+/gi, '$1[REDACTED_KEY]')
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]');
 
-  const secrets = extraSecrets ?? resolveApiKeys(process.env);
+  const secrets =
+    extraSecrets ?? [...resolveApiKeys(process.env), ...resolveGroqApiKeys(process.env)];
   for (const secret of secrets) {
     const trimmed = secret?.trim();
     if (trimmed && trimmed.length >= 8 && sanitized.includes(trimmed)) {
@@ -981,6 +1042,7 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     code === 429 ||
     status === 'RESOURCE_EXHAUSTED' ||
     lower.includes('resource_exhausted') ||
+    lower.includes('rate_limit_exceeded') ||
     lower.includes('rate limit') ||
     lower.includes('too many requests') ||
     lower.includes('quota exceeded');
@@ -990,7 +1052,9 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     status === 'UNAVAILABLE' ||
     lower.includes('high demand') ||
     lower.includes('service unavailable') ||
+    lower.includes('service_unavailable') ||
     lower.includes('temporarily unavailable') ||
+    lower.includes('over capacity') ||
     lower.includes('overloaded');
 
   const isNetworkTransient =
@@ -1001,6 +1065,8 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     status === 'INTERNAL' ||
     lower.includes('econnreset') ||
     lower.includes('etimedout') ||
+    lower.includes('timed out') ||
+    lower.includes('aborted') ||
     lower.includes('fetch failed') ||
     lower.includes('socket hang up') ||
     lower.includes('network error');
@@ -1010,6 +1076,7 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     code === 403 ||
     status === 'PERMISSION_DENIED' ||
     status === 'UNAUTHENTICATED' ||
+    lower.includes('invalid_api_key') ||
     lower.includes('api_key_invalid') ||
     lower.includes('api key not valid') ||
     lower.includes('no gemini api key');

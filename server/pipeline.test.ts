@@ -13,12 +13,16 @@ import {
   deduplicatePracticeQuestions,
   deduplicateStrings,
   extractChronologicalYear,
+  extractJsonObjectString,
+  GROQ_CHAT_COMPLETIONS_URL,
   isAllowedCorsOrigin,
   isCandidateGenerationModel,
   isValidPdfBuffer,
   mergeMindMaps,
   packPagesByCharBudget,
   resolveApiKeys,
+  resolveGroqApiKeys,
+  resolveGroqModelChain,
   resolveModelChain,
   runWithConcurrency,
   sanitizeErrorMessage,
@@ -29,12 +33,14 @@ import {
   discoverAvailableModels,
   extractTextFromPdfBuffer,
   FailoverExhaustedError,
+  generateInsightsWithGroq,
   getUnavailableModelIds,
   resetModelDiscoveryCache,
   runWithKeyAndModelFailover,
+  runWithMultiProviderFailover,
 } from './gemini.ts';
 import { createApp, runWithRetries } from './app.ts';
-import { clearStore } from './store.ts';
+import { clearStore, createDocument, updateDocumentProgress } from './store.ts';
 
 function makeWords(count: number, prefix = 'word'): string {
   return Array.from({ length: count }, (_, i) => `${prefix}${i + 1}`).join(' ');
@@ -1063,4 +1069,307 @@ test('CORS sets Vary: Origin + Access-Control-Max-Age on allowed preflight and b
       server.close((err) => (err ? reject(err) : resolve())),
     );
   }
+});
+
+test('resolveGroqApiKeys, resolveGroqModelChain, extractJsonObjectString, and gsk_ redaction work reliably', () => {
+  const groqKeys = resolveGroqApiKeys({
+    GROQ_API_KEY: 'gsk_PrimaryKeyValue123456',
+    GROQ_API_KEYS: 'gsk_SecondaryKeyValue789012, your_groq_key, gsk_PrimaryKeyValue123456',
+  });
+  assert.deepEqual(groqKeys, ['gsk_PrimaryKeyValue123456', 'gsk_SecondaryKeyValue789012']);
+
+  assert.deepEqual(resolveGroqModelChain({}), ['llama-3.3-70b-versatile']);
+  assert.deepEqual(
+    resolveGroqModelChain({
+      GROQ_MODEL: 'llama-3.1-8b-instant',
+      GROQ_FALLBACK_MODEL: 'llama-3.3-70b-versatile',
+    }),
+    ['llama-3.1-8b-instant', 'llama-3.3-70b-versatile'],
+  );
+
+  const fenced = 'Here is the JSON:\n```json\n{"summary":"ok"}\n```';
+  assert.equal(extractJsonObjectString(fenced), '{"summary":"ok"}');
+
+  const redacted = sanitizeErrorMessage(
+    'Groq rejected gsk_LiveSecretToken987654321 and Gemini AIzaSyLiveSecretToken12345',
+  );
+  assert.equal(redacted.includes('gsk_LiveSecretToken987654321'), false);
+  assert.equal(redacted.includes('AIzaSyLiveSecretToken12345'), false);
+  assert.ok(redacted.includes('[REDACTED_KEY]'));
+});
+
+test('runWithKeyAndModelFailover respects perModelBudgetMs so a 503 spike on early models does not starve later models', async () => {
+  const modelsTried: string[] = [];
+  let fakeNow = 2_000_000;
+
+  const validJson = JSON.stringify({
+    summary: '### Page 1 Summary\n- Succeeded on third Gemini model.',
+    key_points: ['Per-model budget prevented starvation'],
+    timeline_dates: [],
+    historians_quotes: [],
+    cheat_sheet: [],
+    flashcards: [],
+    practice_questions: [],
+    mind_map: { label: 'Budgets', summary: 'Bounded per model', branches: [] },
+    glossary: [],
+  });
+
+  const payload = await runWithKeyAndModelFailover(
+    async (_ai, model) => {
+      modelsTried.push(model);
+      fakeNow += 3_000; // simulate slow upstream response
+      if (model !== 'gemini-third-healthy') {
+        throw Object.assign(new Error('503 UNAVAILABLE: high demand'), { status: 503 });
+      }
+      return validJson;
+    },
+    {
+      keys: ['AIzaSyFakeKeyOne11111'],
+      models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-third-healthy'],
+      maxAttemptsPerModel: 3,
+      totalBudgetMs: 25_000,
+      perModelBudgetMs: 4_000,
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        fakeNow += ms;
+      },
+      createClient: () => ({} as never),
+      label: 'Chunk #1',
+    },
+  );
+
+  assert.ok(payload.summary.includes('Succeeded on third Gemini model.'));
+  assert.equal(
+    modelsTried.filter((m) => m === 'gemini-3.5-flash-lite').length,
+    2,
+    'Should advance before attempt 3 once perModelBudgetMs is exhausted',
+  );
+  assert.equal(
+    modelsTried.filter((m) => m === 'gemini-4-hydrogen').length,
+    2,
+    'Should advance before attempt 3 once perModelBudgetMs is exhausted',
+  );
+  assert.equal(modelsTried.filter((m) => m === 'gemini-third-healthy').length, 1);
+});
+
+test('generateInsightsWithGroq requests JSON from Groq chat completions and normalizes into exact AnalyticsPayload', async () => {
+  let capturedUrl = '';
+  let capturedModel = '';
+  let capturedAuth = '';
+  let capturedResponseFormat = '';
+
+  const groqJson = JSON.stringify({
+    summary: '### Page 1 Summary\n- Mitosis divides somatic cells into identical daughter nuclei.',
+    key_points: ['Prophase condenses chromatin into chromosomes.'],
+    timeline_dates: ['1882 - Walther Flemming coined the term mitosis.'],
+    historians_quotes: ['"Omnis cellula e cellula" — Rudolf Virchow'],
+    cheat_sheet: ['PMAT: Prophase, Metaphase, Anaphase, Telophase'],
+    flashcards: [{ question: 'What aligns chromosomes at the equator?', answer: 'Metaphase' }],
+    practice_questions: [
+      {
+        question: 'During which phase do sister chromatids separate?',
+        options: ['Prophase', 'Metaphase', 'Anaphase', 'Telophase'],
+        correct_index: 2,
+        explanation: 'Sister chromatids are pulled apart to opposite poles during anaphase.',
+        difficulty: 'easy',
+      },
+    ],
+    mind_map: {
+      label: 'Cell Division',
+      summary: 'Stages of eukaryotic mitosis',
+      branches: [
+        {
+          label: 'Nuclear Phases',
+          summary: 'Ordered chromosome separation steps',
+          page_ref: 'Page 01',
+          leaves: [
+            { label: 'Anaphase', summary: 'Chromatid separation', page_ref: 'Page 01' },
+          ],
+        },
+      ],
+    },
+    glossary: [
+      {
+        term: 'Spindle Fibers',
+        definition: 'Microtubule network guiding chromosome movement.',
+        category: 'concept',
+        page_ref: 'Page 01',
+      },
+    ],
+  });
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    capturedUrl = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+    capturedAuth = headers.Authorization || '';
+    const parsedBody = JSON.parse(String(init?.body || '{}')) as {
+      model: string;
+      response_format?: { type?: string };
+    };
+    capturedModel = parsedBody.model;
+    capturedResponseFormat = parsedBody.response_format?.type || '';
+
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: `\`\`\`json\n${groqJson}\n\`\`\`` } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  const result = await generateInsightsWithGroq('--- PAGE 1 ---\nMitosis overview...', {
+    keys: ['gsk_TestGroqSecretKey123456'],
+    env: {},
+    fetchFn: mockFetch,
+    label: 'Chunk #1',
+  });
+
+  assert.equal(capturedUrl, GROQ_CHAT_COMPLETIONS_URL);
+  assert.equal(capturedModel, 'llama-3.3-70b-versatile');
+  assert.equal(capturedResponseFormat, 'json_object');
+  assert.equal(capturedAuth, 'Bearer gsk_TestGroqSecretKey123456');
+  assert.equal(result.mind_map.id, 'root');
+  assert.equal(result.mind_map.branches[0].id, 'b-0');
+  assert.equal(result.mind_map.branches[0].leaves[0].id, 'b-0-l-0');
+  assert.equal(result.practice_questions.length, 1);
+  assert.equal(result.glossary[0].term, 'Spindle Fibers');
+});
+
+test('runWithMultiProviderFailover seamlessly fails over from Gemini 503/429 to Groq and handles missing or failing keys safely', async () => {
+  const geminiModelsCalled: string[] = [];
+  const sseStatuses: string[] = [];
+  let groqCalls = 0;
+
+  const groqPayload = JSON.stringify({
+    summary: '### Page 1 Summary\n- Generated seamlessly via Groq fallback.',
+    key_points: ['Groq rescued Gemini 503 outage'],
+    timeline_dates: [],
+    historians_quotes: [],
+    cheat_sheet: ['Multi-provider resilience'],
+    flashcards: [{ question: 'Which fallback ran?', answer: 'Groq llama-3.3-70b-versatile' }],
+    practice_questions: [],
+    mind_map: { label: 'Failover', summary: 'Gemini to Groq', branches: [] },
+    glossary: [],
+  });
+
+  const mockGroqFetch = (async () => {
+    groqCalls++;
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: groqPayload } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  // 1) Gemini hits 503 across chain -> Groq fallback rescues chunk seamlessly
+  const rescued = await runWithMultiProviderFailover('--- PAGE 1 ---\nStudy notes text.', {
+    geminiKeys: ['AIzaSyFakeGeminiKey111111'],
+    geminiModels: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+    groqKeys: ['gsk_FakeGroqKey222222222'],
+    groqModels: ['llama-3.3-70b-versatile'],
+    label: 'Chunk #1',
+    onStatus: (s) => sseStatuses.push(s),
+    geminiOptions: {
+      maxAttemptsPerModel: 1,
+      sleep: async () => {},
+      createClient: () => ({} as never),
+    },
+    geminiRunner: async (_ai, model) => {
+      geminiModelsCalled.push(model);
+      throw Object.assign(new Error('503 UNAVAILABLE: high demand'), { status: 503 });
+    },
+    groqOptions: {
+      fetchFn: mockGroqFetch,
+      sleep: async () => {},
+    },
+  });
+
+  assert.deepEqual(geminiModelsCalled, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  assert.equal(groqCalls, 1);
+  assert.ok(rescued.summary.includes('Generated seamlessly via Groq fallback.'));
+  assert.ok(sseStatuses.some((s) => s.includes('Groq backup AI (llama-3.3-70b-versatile)')));
+
+  // 2) Only GROQ_API_KEY configured (no Gemini key) -> routes directly to Groq without crashing
+  const groqOnly = await runWithMultiProviderFailover('--- PAGE 1 ---\nGroq only chunk.', {
+    geminiKeys: [],
+    groqKeys: ['gsk_FakeGroqKey222222222'],
+    groqOptions: { fetchFn: mockGroqFetch, sleep: async () => {} },
+  });
+  assert.ok(groqOnly.summary.includes('Generated seamlessly via Groq fallback.'));
+
+  // 3) GROQ_API_KEY absent and Gemini fails -> throws clean FailoverExhaustedError without crashing
+  await assert.rejects(
+    runWithMultiProviderFailover('--- PAGE 1 ---\nNo groq key.', {
+      geminiKeys: ['AIzaSyFakeGeminiKey111111'],
+      geminiModels: ['gemini-3.5-flash-lite'],
+      groqKeys: [],
+      geminiOptions: {
+        maxAttemptsPerModel: 1,
+        sleep: async () => {},
+        createClient: () => ({} as never),
+      },
+      geminiRunner: async () => {
+        throw Object.assign(
+          new Error('429 RESOURCE_EXHAUSTED for AIzaSyFakeGeminiKey111111'),
+          { status: 429 },
+        );
+      },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof FailoverExhaustedError);
+      assert.equal(err.message.includes('AIzaSyFakeGeminiKey111111'), false);
+      return true;
+    },
+  );
+
+  // 4) Both Gemini and Groq fail -> throws sanitized FailoverExhaustedError with zero leaked keys
+  const failingGroqFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        error: { message: '429 rate_limit_exceeded using gsk_FakeGroqKey222222222' },
+      }),
+      { status: 429, headers: { 'Content-Type': 'application/json' } },
+    )) as typeof fetch;
+
+  await assert.rejects(
+    runWithMultiProviderFailover('--- PAGE 1 ---\nBoth fail.', {
+      geminiKeys: ['AIzaSyFakeGeminiKey111111'],
+      geminiModels: ['gemini-3.5-flash-lite'],
+      groqKeys: ['gsk_FakeGroqKey222222222'],
+      geminiOptions: {
+        maxAttemptsPerModel: 1,
+        sleep: async () => {},
+        createClient: () => ({} as never),
+      },
+      geminiRunner: async () => {
+        throw Object.assign(new Error('503 UNAVAILABLE AIzaSyFakeGeminiKey111111'), {
+          status: 503,
+        });
+      },
+      groqOptions: {
+        maxAttemptsPerModel: 1,
+        fetchFn: failingGroqFetch,
+        sleep: async () => {},
+      },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof FailoverExhaustedError);
+      assert.equal(err.message.includes('AIzaSyFakeGeminiKey111111'), false);
+      assert.equal(err.message.includes('gsk_FakeGroqKey222222222'), false);
+      assert.ok(err.message.includes('Gemini') && err.message.includes('Groq'));
+      return true;
+    },
+  );
+
+  // 5) SSE progress store redacts any accidental secret before emitting
+  clearStore();
+  createDocument('doc-redact-1', 'notes.pdf');
+  const updated = updateDocumentProgress('doc-redact-1', {
+    step: 'analyze',
+    stage: 'Retrying with key gsk_LeakInSse1234567890 and AIzaSyLeakInSse1234567890',
+    error: 'Failed with Bearer secret.jwt.token',
+  });
+  assert.ok(updated);
+  assert.equal(updated.stage.includes('gsk_LeakInSse1234567890'), false);
+  assert.equal(updated.stage.includes('AIzaSyLeakInSse1234567890'), false);
+  assert.equal(updated.error?.includes('secret.jwt.token'), false);
 });

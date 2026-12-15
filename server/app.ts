@@ -341,7 +341,12 @@ export function createApiRouter(deps: PipelineDeps = defaultDeps): express.Route
 
     const writeEvent = (payload: DocumentProgressEvent) => {
       if (res.writableEnded) return;
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      const safePayload: DocumentProgressEvent = {
+        ...payload,
+        stage: sanitizeErrorMessage(payload.stage),
+        ...(payload.error ? { error: sanitizeErrorMessage(payload.error) } : {}),
+      };
+      res.write(`data: ${JSON.stringify(safePayload)}\n\n`);
     };
 
     // Emit current snapshot immediately so late subscribers stay in sync

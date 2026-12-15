@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import type { AnalyticsPayload } from './pipeline.ts';
+import { sanitizeErrorMessage, type AnalyticsPayload } from './pipeline.ts';
 
 export type DocumentStatus = 'processing' | 'completed' | 'failed';
 export type PipelineStep = 'extract' | 'chunk' | 'analyze' | 'compile' | 'completed' | 'failed';
@@ -101,7 +101,7 @@ export function updateDocumentProgress(
 
   if (patch.status !== undefined) doc.status = patch.status;
   if (patch.step !== undefined) doc.step = patch.step;
-  if (patch.stage !== undefined) doc.stage = patch.stage;
+  if (patch.stage !== undefined) doc.stage = sanitizeErrorMessage(patch.stage);
   if (patch.progress !== undefined) doc.progress = Math.max(0, Math.min(100, Math.round(patch.progress)));
   if (patch.totalPages !== undefined) doc.totalPages = patch.totalPages;
   if (patch.processedChunks !== undefined) doc.processedChunks = patch.processedChunks;
@@ -109,7 +109,7 @@ export function updateDocumentProgress(
   if (patch.mode !== undefined) doc.mode = patch.mode;
 
   if (patch.error) {
-    doc.error = patch.error;
+    doc.error = sanitizeErrorMessage(patch.error);
   } else if (patch.status && patch.status !== 'failed') {
     delete doc.error;
   }
