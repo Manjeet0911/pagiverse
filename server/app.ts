@@ -79,17 +79,22 @@ export async function runWithRetries<T>(
       const safeMsg = sanitizeErrorMessage(
         err instanceof Error ? err.message : String(err),
       );
-      lastError = err instanceof Error ? err : new Error(safeMsg);
-
-      console.warn(
-        `[${label}] Attempt ${attempt + 1}/${maxRetries} failed — ${classified.summary}`,
-      );
 
       // Do not stack redundant outer retries if key rotation + model fallback already ran
       const exhaustedFailover =
         typeof err === 'object' &&
         err !== null &&
         (err as { exhaustedFailover?: boolean }).exhaustedFailover === true;
+
+      const sanitizedError = new Error(safeMsg || `${label} failed.`);
+      if (exhaustedFailover) {
+        (sanitizedError as Error & { exhaustedFailover?: boolean }).exhaustedFailover = true;
+      }
+      lastError = sanitizedError;
+
+      console.warn(
+        `[${label}] Attempt ${attempt + 1}/${maxRetries} failed — ${classified.summary}`,
+      );
 
       if (classified.isNonRetryable || exhaustedFailover) {
         throw lastError;
@@ -140,9 +145,12 @@ export async function processPdfDocument(
     try {
       extraction = await deps.extractPdf(fileBuffer);
     } catch (extractErr) {
+      const safeExtractMsg = sanitizeErrorMessage(
+        extractErr instanceof Error ? extractErr.message : String(extractErr),
+      );
       console.warn(
         `[Pipeline] Text extraction failed for ${docId}, falling back to multimodal PDF analysis:`,
-        extractErr instanceof Error ? extractErr.message : String(extractErr),
+        safeExtractMsg,
       );
     }
 
@@ -395,8 +403,9 @@ export function createApiRouter(deps: PipelineDeps = defaultDeps): express.Route
   });
 
   router.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('[API Error]', err.message);
-    res.status(400).json({ detail: err.message || 'Invalid request.' });
+    const safeMsg = sanitizeErrorMessage(err?.message || 'Invalid request.');
+    console.error('[API Error]', safeMsg);
+    res.status(400).json({ detail: safeMsg || 'Invalid request.' });
   });
 
   return router;
@@ -408,18 +417,25 @@ export function createApp(deps: PipelineDeps = defaultDeps): express.Express {
   // Cross-origin support for split Vercel frontend -> Render backend deployments
   // (covers both standard fetch calls and EventSource SSE streams on /api/*)
   app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Vary', 'Origin');
     const origin = req.headers.origin;
-    if (origin && isAllowedCorsOrigin(origin, process.env)) {
+    const isAllowedOrigin = Boolean(origin && isAllowedCorsOrigin(origin, process.env));
+
+    if (isAllowedOrigin && origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
         'Content-Type, Cache-Control, Pragma, Authorization',
       );
+      res.setHeader('Access-Control-Max-Age', '600');
     }
 
     if (req.method === 'OPTIONS') {
+      if (origin && !isAllowedOrigin) {
+        res.status(403).json({ detail: 'Origin not allowed by CORS policy.' });
+        return;
+      }
       res.status(204).end();
       return;
     }

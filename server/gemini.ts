@@ -1,23 +1,267 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { extractText } from 'unpdf';
 import {
+  buildSmartModelChain,
   classifyGeminiError,
   computeBackoffDelayMs,
   deduplicateGlossary,
   deduplicatePracticeQuestions,
   mergeMindMaps,
+  normalizeModelId,
   resolveApiKeys,
-  resolveModelChain,
   sanitizeErrorMessage,
   type AnalyticsPayload,
+  type DiscoveredModelEntry,
   type ExtractedPage,
 } from './pipeline.ts';
 
 const MAX_INLINE_PDF_BYTES = 20 * 1024 * 1024; // 20 MB limit for inlineData PDFs
 const DEFAULT_MAX_ATTEMPTS_PER_MODEL = 3;
 const DEFAULT_FAILOVER_BUDGET_MS = 45_000;
+const DEFAULT_DISCOVERY_TIMEOUT_PER_KEY_MS = 5_000;
+const DEFAULT_DISCOVERY_BUDGET_MS = 10_000;
+export const MODEL_DISCOVERY_TTL_MS = 12 * 60 * 1000; // 12 minutes cache TTL
+const UNAVAILABLE_MODEL_TTL_MS = 15 * 60 * 1000; // 15 minutes 404 eviction TTL
 
 let rotatorCursor = 0;
+
+interface ModelDiscoveryCacheState {
+  discovered: DiscoveredModelEntry[];
+  fetchedAt: number;
+  hasSucceeded: boolean;
+  inFlight: Promise<string[]> | null;
+}
+
+const discoveryCache: ModelDiscoveryCacheState = {
+  discovered: [],
+  fetchedAt: 0,
+  hasSucceeded: false,
+  inFlight: null,
+};
+
+// Map<normalizedModelId, expiresAtEpochMs>
+const unavailableModelsCache = new Map<string, number>();
+
+export function markModelUnavailable(
+  modelId: string,
+  ttlMs = UNAVAILABLE_MODEL_TTL_MS,
+  nowFn: () => number = Date.now,
+): void {
+  const norm = normalizeModelId(modelId);
+  if (!norm) return;
+  unavailableModelsCache.set(norm, nowFn() + Math.max(1000, ttlMs));
+}
+
+export function getUnavailableModelIds(nowFn: () => number = Date.now): Set<string> {
+  const now = nowFn();
+  const active = new Set<string>();
+  for (const [id, expiresAt] of unavailableModelsCache.entries()) {
+    if (expiresAt > now) {
+      active.add(id);
+    } else {
+      unavailableModelsCache.delete(id);
+    }
+  }
+  return active;
+}
+
+export function resetModelDiscoveryCache(): void {
+  discoveryCache.discovered = [];
+  discoveryCache.fetchedAt = 0;
+  discoveryCache.hasSucceeded = false;
+  discoveryCache.inFlight = null;
+  unavailableModelsCache.clear();
+}
+
+export interface DiscoverModelsOptions {
+  keys?: string[];
+  env?: Record<string, string | undefined>;
+  forceRefresh?: boolean;
+  ttlMs?: number;
+  timeoutPerKeyMs?: number;
+  discoveryBudgetMs?: number;
+  now?: () => number;
+  createClient?: (apiKey: string) => GoogleGenAI;
+  listModels?: (ai: GoogleGenAI) => Promise<DiscoveredModelEntry[]>;
+  logOnResolve?: boolean;
+}
+
+function withBoundedTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  const safeTimeout = Math.max(50, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, safeTimeout);
+
+    promise.then(
+      (value) => {
+        if (timer) clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function defaultListModels(ai: GoogleGenAI): Promise<DiscoveredModelEntry[]> {
+  const pager = await ai.models.list({ config: { pageSize: 100 } });
+  const entries: DiscoveredModelEntry[] = [];
+  for await (const model of pager) {
+    if (model && typeof model === 'object') {
+      entries.push({
+        name: model.name,
+        displayName: model.displayName,
+        supportedActions: model.supportedActions,
+      });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Queries Gemini `models.list()` using configured API keys (cached in memory with TTL)
+ * and builds the prioritized candidate model chain for `generateContent`.
+ */
+export async function discoverAvailableModels(
+  options: DiscoverModelsOptions = {},
+): Promise<string[]> {
+  const env = options.env ?? process.env;
+  const nowFn = options.now ?? Date.now;
+  const ttlMs = options.ttlMs ?? MODEL_DISCOVERY_TTL_MS;
+  const unavailable = getUnavailableModelIds(nowFn);
+
+  const cacheFresh =
+    !options.forceRefresh &&
+    discoveryCache.fetchedAt > 0 &&
+    nowFn() - discoveryCache.fetchedAt < ttlMs;
+
+  if (cacheFresh) {
+    return buildSmartModelChain({
+      env,
+      discoveredModels: discoveryCache.discovered,
+      unavailableModels: unavailable,
+    });
+  }
+
+  if (!options.forceRefresh && discoveryCache.inFlight) {
+    return discoveryCache.inFlight;
+  }
+
+  const refreshPromise = (async (): Promise<string[]> => {
+    const activeKeys = options.keys ?? resolveApiKeys(env);
+    const createClient = options.createClient ?? defaultCreateClient;
+    const listModels = options.listModels ?? defaultListModels;
+    const timeoutPerKeyMs = Math.max(
+      50,
+      options.timeoutPerKeyMs ?? DEFAULT_DISCOVERY_TIMEOUT_PER_KEY_MS,
+    );
+    const discoveryBudgetMs = Math.max(
+      timeoutPerKeyMs,
+      options.discoveryBudgetMs ?? DEFAULT_DISCOVERY_BUDGET_MS,
+    );
+    const discoveryStartMs = nowFn();
+
+    let discovered: DiscoveredModelEntry[] = [];
+    let succeeded = false;
+
+    if (activeKeys.length > 0) {
+      for (let i = 0; i < activeKeys.length; i++) {
+        const remainingBudgetMs = discoveryBudgetMs - (nowFn() - discoveryStartMs);
+        if (remainingBudgetMs <= 50) {
+          console.warn(
+            `[Gemini Models] Discovery time budget (${discoveryBudgetMs}ms) reached; using fallback defaults.`,
+          );
+          break;
+        }
+
+        const effectiveTimeoutMs = Math.min(timeoutPerKeyMs, remainingBudgetMs);
+        try {
+          const ai = createClient(activeKeys[i]);
+          discovered = await withBoundedTimeout(
+            listModels(ai),
+            effectiveTimeoutMs,
+            `DEADLINE_EXCEEDED: models.list() timed out after ${effectiveTimeoutMs}ms`,
+          );
+          succeeded = true;
+          break;
+        } catch (err) {
+          const classified = classifyGeminiError(err);
+          console.warn(
+            `[Gemini Models] models.list() failed on Key #${i + 1}/${activeKeys.length} — ${classified.summary}`,
+          );
+        }
+      }
+    }
+
+    if (succeeded) {
+      discoveryCache.discovered = discovered;
+      discoveryCache.fetchedAt = nowFn();
+      discoveryCache.hasSucceeded = true;
+    } else if (discoveryCache.hasSucceeded) {
+      // Retain last known good discovery briefly while still marking refresh attempt time
+      discoveryCache.fetchedAt = nowFn() - Math.floor(ttlMs * 0.75);
+    } else {
+      // Brief negative-cache window (~60s) so consecutive chunks don't spam unreachable models.list()
+      discoveryCache.fetchedAt = nowFn() - Math.max(0, ttlMs - 60_000);
+    }
+
+    const activeChain = buildSmartModelChain({
+      env,
+      discoveredModels: discoveryCache.discovered,
+      unavailableModels: getUnavailableModelIds(nowFn),
+    });
+
+    if (options.logOnResolve !== false) {
+      const sourceLabel = succeeded
+        ? `discovered ${discovered.length} models`
+        : 'fallback defaults';
+      console.log(
+        `[Gemini Models] Active chain (${sourceLabel}): ${activeChain.join(' -> ')}`,
+      );
+    }
+
+    return activeChain;
+  })();
+
+  discoveryCache.inFlight = refreshPromise;
+  try {
+    return await refreshPromise;
+  } finally {
+    if (discoveryCache.inFlight === refreshPromise) {
+      discoveryCache.inFlight = null;
+    }
+  }
+}
+
+/**
+ * Warms the Gemini model discovery cache on server startup and logs the active chain
+ * without blocking HTTP server startup if no keys are configured or the API is briefly busy.
+ */
+export async function initializeGeminiModels(): Promise<string[]> {
+  const keys = resolveApiKeys(process.env);
+  if (keys.length === 0) {
+    const fallbackChain = buildSmartModelChain({ env: process.env });
+    console.log(
+      `[Gemini Models] Active chain (no API keys configured yet): ${fallbackChain.join(' -> ')}`,
+    );
+    return fallbackChain;
+  }
+
+  return discoverAvailableModels({
+    keys,
+    env: process.env,
+    forceRefresh: true,
+    logOnResolve: true,
+  });
+}
 
 export class FailoverExhaustedError extends Error {
   readonly exhaustedFailover = true;
@@ -278,15 +522,25 @@ export async function runWithKeyAndModelFailover(
     );
   }
 
-  const activeModels = options.models ?? resolveModelChain(process.env);
+  const now = options.now ?? Date.now;
+  const unavailableAtStart = getUnavailableModelIds(now);
+  const rawModels = options.models
+    ? options.models.map((m) => normalizeModelId(m)).filter(Boolean)
+    : await discoverAvailableModels({
+        keys: activeKeys,
+        now,
+        createClient: options.createClient,
+        logOnResolve: false,
+      });
+
+  const activeModels = rawModels.filter((m) => !unavailableAtStart.has(m));
   if (activeModels.length === 0) {
-    throw new Error('No Gemini model is configured on the server.');
+    throw new Error('No available Gemini models remain in the configured fallback chain.');
   }
 
   const maxAttemptsPerModel = Math.max(1, options.maxAttemptsPerModel ?? DEFAULT_MAX_ATTEMPTS_PER_MODEL);
   const totalBudgetMs = Math.max(1000, options.totalBudgetMs ?? DEFAULT_FAILOVER_BUDGET_MS);
   const sleep = options.sleep ?? defaultSleep;
-  const now = options.now ?? Date.now;
   const rng = options.rng ?? Math.random;
   const createClient = options.createClient ?? defaultCreateClient;
   const labelPrefix = options.label ? ` [${options.label}]` : '';
@@ -299,6 +553,11 @@ export async function runWithKeyAndModelFailover(
   for (let modelIndex = 0; modelIndex < activeModels.length; modelIndex++) {
     const model = activeModels[modelIndex];
 
+    // Skip if another concurrent chunk just marked this model 404 unavailable
+    if (getUnavailableModelIds(now).has(model)) {
+      continue;
+    }
+
     if (modelIndex > 0) {
       const remainingBeforeFallback = totalBudgetMs - (now() - startTime);
       if (remainingBeforeFallback <= 0) {
@@ -308,10 +567,10 @@ export async function runWithKeyAndModelFailover(
         break;
       }
       console.warn(
-        `[API Rotator]${labelPrefix} Primary model "${activeModels[modelIndex - 1]}" failed repeatedly; falling back to "${model}".`,
+        `[API Rotator]${labelPrefix} Switching from "${activeModels[modelIndex - 1]}" to fallback model "${model}".`,
       );
       options.onStatus?.(
-        `High demand on primary AI model — switching to backup model (${model})...`,
+        `Switching to available backup AI model (${model})...`,
       );
     }
 
@@ -383,6 +642,10 @@ export async function runWithKeyAndModelFailover(
           }
 
           if (classified.isModelNotFound) {
+            markModelUnavailable(model, UNAVAILABLE_MODEL_TTL_MS, now);
+            console.warn(
+              `[API Rotator]${labelPrefix} Marked model "${model}" unavailable (404 NOT_FOUND); moving immediately to next candidate.`,
+            );
             skipToFallbackModel = true;
             break;
           }

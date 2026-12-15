@@ -4,6 +4,7 @@ import http from 'node:http';
 import { jsPDF } from 'jspdf';
 import {
   aggregateInsights,
+  buildSmartModelChain,
   classifyGeminiError,
   computeBackoffDelayMs,
   countWords,
@@ -13,6 +14,7 @@ import {
   deduplicateStrings,
   extractChronologicalYear,
   isAllowedCorsOrigin,
+  isCandidateGenerationModel,
   isValidPdfBuffer,
   mergeMindMaps,
   packPagesByCharBudget,
@@ -24,8 +26,11 @@ import {
   sortTimelineChronologically,
 } from './pipeline.ts';
 import {
+  discoverAvailableModels,
   extractTextFromPdfBuffer,
   FailoverExhaustedError,
+  getUnavailableModelIds,
+  resetModelDiscoveryCache,
   runWithKeyAndModelFailover,
 } from './gemini.ts';
 import { createApp, runWithRetries } from './app.ts';
@@ -755,6 +760,304 @@ test('CORS allows Vercel frontends, Render origin, and configured origins for fe
     assert.equal(sseRes.headers.get('access-control-allow-origin'), vercelOrigin);
     assert.ok(sseRes.headers.get('content-type')?.includes('text/event-stream'));
     await sseRes.text();
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
+});
+
+test('isCandidateGenerationModel and buildSmartModelChain filter non-text/deprecated models and prioritize fast current-gen Flash models', () => {
+  assert.equal(
+    isCandidateGenerationModel({
+      name: 'models/gemini-4-hydrogen',
+      supportedActions: ['generateContent', 'countTokens'],
+    }),
+    true,
+  );
+  assert.equal(
+    isCandidateGenerationModel({
+      name: 'models/gemini-embedding-2',
+      supportedActions: ['embedContent'],
+    }),
+    false,
+  );
+  assert.equal(
+    isCandidateGenerationModel({
+      name: 'models/imagen-3.0-generate-002',
+      supportedActions: ['predict'],
+    }),
+    false,
+  );
+  assert.equal(
+    isCandidateGenerationModel({
+      name: 'models/gemini-3.8-flash-tts',
+      supportedActions: ['generateContent'],
+    }),
+    false,
+  );
+  assert.equal(
+    isCandidateGenerationModel({
+      name: 'models/gemini-2.0-flash',
+      supportedActions: ['generateContent'],
+    }),
+    false,
+  );
+
+  const discovered = [
+    { name: 'models/gemini-embedding-2', supportedActions: ['embedContent'] },
+    { name: 'models/veo-2.0-generate-001', supportedActions: ['predictLongRunning'] },
+    { name: 'models/gemini-3.8-flash-lite-tts', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-2.0-flash', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-neon', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-3.5-flash-lite', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+  ];
+
+  // Stale GEMINI_MODEL not present in discovered models is skipped cleanly; valid fallback + ranked discovered follow
+  const chain = buildSmartModelChain({
+    env: {
+      GEMINI_MODEL: 'gemini-2.5-flash-deprecated-404',
+      GEMINI_FALLBACK_MODEL: 'gemini-3.5-flash-lite',
+    },
+    discoveredModels: discovered,
+  });
+
+  assert.equal(chain[0], 'gemini-3.5-flash-lite');
+  assert.equal(chain[1], 'gemini-4-hydrogen');
+  assert.equal(chain[2], 'gemini-4-neon');
+  assert.equal(chain[3], 'gemini-2.5-flash');
+  assert.equal(chain.includes('gemini-embedding-2'), false);
+  assert.equal(chain.includes('gemini-2.0-flash'), false);
+  assert.equal(chain.includes('gemini-2.5-flash-deprecated-404'), false);
+
+  // When discovery is unreachable/empty, safe fallback includes gemini-3.5-flash-lite
+  const fallbackOnly = buildSmartModelChain({ env: {}, discoveredModels: [] });
+  assert.deepEqual(fallbackOnly, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+});
+
+test('discoverAvailableModels rotates keys, caches with TTL, and falls back to safe defaults when models.list() fails', async () => {
+  resetModelDiscoveryCache();
+  let fakeNow = 5_000_000;
+  let listCalls = 0;
+
+  const firstChain = await discoverAvailableModels({
+    keys: ['AIzaSyFakeKeyOne11111', 'AIzaSyFakeKeyTwo22222'],
+    env: {},
+    ttlMs: 10 * 60 * 1000,
+    now: () => fakeNow,
+    createClient: () => ({} as never),
+    logOnResolve: false,
+    listModels: async () => {
+      listCalls++;
+      if (listCalls === 1) {
+        throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+      }
+      return [
+        { name: 'models/gemini-3.5-flash-lite', supportedActions: ['generateContent'] },
+        { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
+      ];
+    },
+  });
+
+  assert.equal(listCalls, 2, 'Should rotate to Key #2 after Key #1 fails models.list()');
+  assert.deepEqual(firstChain, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+
+  // Second call within TTL must hit cache without calling listModels again
+  fakeNow += 60_000;
+  const cachedChain = await discoverAvailableModels({
+    keys: ['AIzaSyFakeKeyOne11111'],
+    env: {},
+    ttlMs: 10 * 60 * 1000,
+    now: () => fakeNow,
+    createClient: () => ({} as never),
+    logOnResolve: false,
+    listModels: async () => {
+      listCalls++;
+      return [];
+    },
+  });
+  assert.equal(listCalls, 2, 'Should serve cached discovery results within TTL');
+  assert.deepEqual(cachedChain, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+
+  // Reset and simulate models.list() outage -> safe default includes gemini-3.5-flash-lite
+  resetModelDiscoveryCache();
+  const offlineChain = await discoverAvailableModels({
+    keys: ['AIzaSyFakeKeyOne11111'],
+    env: {},
+    now: () => fakeNow,
+    createClient: () => ({} as never),
+    logOnResolve: false,
+    listModels: async () => {
+      throw new Error('ECONNRESET network unreachable');
+    },
+  });
+  assert.ok(offlineChain.includes('gemini-3.5-flash-lite'));
+});
+
+test('runWithKeyAndModelFailover immediately marks 404 NOT_FOUND models unavailable and skips them on subsequent calls', async () => {
+  resetModelDiscoveryCache();
+  const invokedModels: string[] = [];
+  const sleeps: number[] = [];
+  let fakeNow = 8_000_000;
+
+  const validJson = JSON.stringify({
+    summary: '### Page 1 Summary\n- Succeeded on live model.',
+    key_points: ['404 model skipped immediately'],
+    timeline_dates: [],
+    historians_quotes: [],
+    cheat_sheet: [],
+    flashcards: [],
+    practice_questions: [],
+    mind_map: { label: 'Discovery', summary: 'Live models', branches: [] },
+    glossary: [],
+  });
+
+  const result1 = await runWithKeyAndModelFailover(
+    async (_ai, model) => {
+      invokedModels.push(model);
+      if (model === 'gemini-dead-model-404') {
+        throw Object.assign(new Error('404 NOT_FOUND: model is not found for API version v1beta'), {
+          status: 404,
+        });
+      }
+      return validJson;
+    },
+    {
+      keys: ['AIzaSyFakeKeyOne11111', 'AIzaSyFakeKeyTwo22222'],
+      models: ['gemini-dead-model-404', 'gemini-3.5-flash-lite'],
+      maxAttemptsPerModel: 3,
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        fakeNow += ms;
+      },
+      createClient: () => ({} as never),
+      label: 'Chunk #1',
+    },
+  );
+
+  assert.ok(result1.summary.includes('Succeeded on live model.'));
+  assert.deepEqual(
+    invokedModels,
+    ['gemini-dead-model-404', 'gemini-3.5-flash-lite'],
+    'Dead 404 model must only be tried once before switching immediately to next model',
+  );
+  assert.equal(sleeps.length, 0, '404 model switch must not waste backoff delay');
+  assert.equal(getUnavailableModelIds(() => fakeNow).has('gemini-dead-model-404'), true);
+
+  // Subsequent call should skip the already-evicted 404 model entirely
+  invokedModels.length = 0;
+  await runWithKeyAndModelFailover(
+    async (_ai, model) => {
+      invokedModels.push(model);
+      return validJson;
+    },
+    {
+      keys: ['AIzaSyFakeKeyOne11111'],
+      models: ['gemini-dead-model-404', 'gemini-3.5-flash-lite'],
+      now: () => fakeNow,
+      createClient: () => ({} as never),
+    },
+  );
+  assert.deepEqual(invokedModels, ['gemini-3.5-flash-lite']);
+  resetModelDiscoveryCache();
+});
+
+test('discoverAvailableModels enforces bounded timeoutPerKeyMs and discoveryBudgetMs when models.list() stalls', async () => {
+  resetModelDiscoveryCache();
+  let calls = 0;
+
+  const start = Date.now();
+  const chain = await discoverAvailableModels({
+    keys: ['AIzaSyFakeKeyOne11111', 'AIzaSyFakeKeyTwo22222'],
+    env: {},
+    forceRefresh: true,
+    timeoutPerKeyMs: 80,
+    discoveryBudgetMs: 140,
+    createClient: () => ({} as never),
+    logOnResolve: false,
+    listModels: () => {
+      calls++;
+      // Simulate an upstream network hang that never resolves on its own
+      return new Promise(() => {});
+    },
+  });
+  const elapsedMs = Date.now() - start;
+
+  assert.ok(calls >= 1 && calls <= 2, `Expected bounded calls, got ${calls}`);
+  assert.ok(elapsedMs < 1000, `Discovery stall should resolve quickly within budget, took ${elapsedMs}ms`);
+  assert.ok(
+    chain.includes('gemini-3.5-flash-lite'),
+    'Timed-out discovery must fall back safely to chain including gemini-3.5-flash-lite',
+  );
+  resetModelDiscoveryCache();
+});
+
+test('resolveApiKeys parses GEMINI_API_KEYS and sanitizeErrorMessage redacts active secrets and auth headers', async () => {
+  const keys = resolveApiKeys({
+    GEMINI_API_KEY_PRIMARY: 'custom-primary-secret-001',
+    GEMINI_API_KEYS: 'custom-secondary-secret-002, your_placeholder_key, custom-primary-secret-001',
+  });
+  assert.deepEqual(keys, ['custom-primary-secret-001', 'custom-secondary-secret-002']);
+
+  const rawLeak =
+    'Request failed with x-goog-api-key: custom-primary-secret-001 and ?key=secretParam123 and AIzaSyLeakTest1234567890 and Bearer tok.abc.xyz';
+  const cleaned = sanitizeErrorMessage(rawLeak, keys);
+  assert.equal(cleaned.includes('custom-primary-secret-001'), false);
+  assert.equal(cleaned.includes('secretParam123'), false);
+  assert.equal(cleaned.includes('AIzaSyLeakTest1234567890'), false);
+  assert.equal(cleaned.includes('tok.abc.xyz'), false);
+
+  // Verify runWithRetries redacts secrets before rethrowing
+  await assert.rejects(
+    runWithRetries(
+      'Chunk #9',
+      async () => {
+        throw Object.assign(new Error('403 PERMISSION_DENIED for AIzaSySecretKeyLeak99999'), {
+          status: 403,
+        });
+      },
+      { maxRetries: 2 },
+    ),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message.includes('AIzaSySecretKeyLeak99999'), false);
+      assert.ok(err.message.includes('[REDACTED_KEY]'));
+      return true;
+    },
+  );
+});
+
+test('CORS sets Vary: Origin + Access-Control-Max-Age on allowed preflight and blocks untrusted OPTIONS preflight', async () => {
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const allowedPreflight = await fetch(`${baseUrl}/api/health`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://pagiverse-1.onrender.com' },
+    });
+    assert.equal(allowedPreflight.status, 204);
+    assert.equal(
+      allowedPreflight.headers.get('access-control-allow-origin'),
+      'https://pagiverse-1.onrender.com',
+    );
+    assert.equal(allowedPreflight.headers.get('vary'), 'Origin');
+    assert.equal(allowedPreflight.headers.get('access-control-max-age'), '600');
+
+    const blockedPreflight = await fetch(`${baseUrl}/api/health`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://malicious.attacker.test' },
+    });
+    assert.equal(blockedPreflight.status, 403);
+    assert.equal(blockedPreflight.headers.get('access-control-allow-origin'), null);
+    assert.equal(blockedPreflight.headers.get('vary'), 'Origin');
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve())),

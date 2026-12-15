@@ -628,11 +628,17 @@ export function aggregateInsights(
 }
 
 export function resolveApiKeys(env: Record<string, string | undefined>): string[] {
+  const commaKeys =
+    typeof env.GEMINI_API_KEYS === 'string' && env.GEMINI_API_KEYS.trim()
+      ? env.GEMINI_API_KEYS.split(',')
+      : [];
+
   const candidates = [
     env.GEMINI_API_KEY,
     env.GEMINI_API_KEY_PRIMARY,
     env.GEMINI_API_KEY_SECONDARY,
     env.GEMINI_API_KEY_TERTIARY,
+    ...commaKeys,
   ];
 
   const activeKeys: string[] = [];
@@ -648,17 +654,139 @@ export function resolveApiKeys(env: Record<string, string | undefined>): string[
 export const DEFAULT_PRIMARY_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
+export interface DiscoveredModelEntry {
+  name?: string;
+  displayName?: string;
+  supportedActions?: string[];
+  supportedGenerationMethods?: string[];
+}
+
+export interface BuildSmartModelChainOptions {
+  env?: Record<string, string | undefined>;
+  discoveredModels?: DiscoveredModelEntry[];
+  unavailableModels?: ReadonlySet<string> | string[];
+  maxCandidates?: number;
+}
+
+/**
+ * Strips leading `models/` prefix and trims whitespace from a Gemini model identifier.
+ */
+export function normalizeModelId(rawName: string | undefined): string {
+  return String(rawName || '')
+    .trim()
+    .replace(/^models\//i, '')
+    .trim();
+}
+
+const EXCLUDED_MODEL_PATTERNS = [
+  /embed/i,
+  /imagen/i,
+  /\bveo\b/i,
+  /-tts\b/i,
+  /\btts\b/i,
+  /transcribe/i,
+  /translate/i,
+  /-live\b/i,
+  /\blive-/i,
+  /native-audio/i,
+  /-audio\b/i,
+  /-image\b/i,
+  /nano-banana/i,
+  /\bomni\b/i,
+  /\bgenie\b/i,
+  /\blyria\b/i,
+  /decision/i,
+  /robotics/i,
+  /computer-use/i,
+  /deep-research/i,
+  /\baqa\b/i,
+  /learnlm/i,
+  /gemma/i,
+  /vision/i,
+  /thinking/i,
+];
+
+const DEPRECATED_LEGACY_PATTERNS = [
+  /^gemini-1(?:\.\d+)?\b/i,
+  /^gemini-2\.0\b/i,
+  /^gemini-pro(?:-latest)?$/i,
+  /^gemini-ultra\b/i,
+];
+
+/**
+ * Returns true if a discovered model entry supports `generateContent` and is a
+ * non-deprecated Gemini text/multimodal model suitable for structured JSON extraction.
+ */
+export function isCandidateGenerationModel(entry: DiscoveredModelEntry | string): boolean {
+  const rawName = typeof entry === 'string' ? entry : entry?.name;
+  const id = normalizeModelId(rawName);
+  if (!id || !/^gemini-/i.test(id)) return false;
+
+  if (DEPRECATED_LEGACY_PATTERNS.some((re) => re.test(id))) {
+    return false;
+  }
+  if (EXCLUDED_MODEL_PATTERNS.some((re) => re.test(id))) {
+    return false;
+  }
+
+  if (typeof entry !== 'string' && entry) {
+    const actions = Array.isArray(entry.supportedActions) && entry.supportedActions.length > 0
+      ? entry.supportedActions
+      : Array.isArray(entry.supportedGenerationMethods) && entry.supportedGenerationMethods.length > 0
+        ? entry.supportedGenerationMethods
+        : null;
+
+    if (actions && !actions.some((a) => String(a).toLowerCase() === 'generatecontent')) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Assigns a deterministic priority score to candidate Gemini models so fast,
+ * current-generation Flash / Hydrogen / Flash-Lite models sort ahead of Pro and
+ * older discovered generations.
+ */
+export function scoreDiscoveredGeminiModel(modelId: string): number {
+  const id = normalizeModelId(modelId).toLowerCase();
+  let score = 0;
+
+  // Generation tier
+  if (id.startsWith('gemini-4')) score += 400;
+  else if (id.startsWith('gemini-3.5')) score += 350;
+  else if (id.startsWith('gemini-3')) score += 320;
+  else if (id.startsWith('gemini-2.5')) score += 180;
+  else score += 100;
+
+  // Family tier: prioritize fast JSON-capable Flash / Hydrogen / Flash-Lite first
+  if (id.includes('hydrogen')) score += 95;
+  else if (id.includes('flash-lite')) score += 88;
+  else if (id.includes('flash')) score += 90;
+  else if (id.includes('neon')) score += 70;
+  else if (id.includes('pro')) score += 65;
+  else if (id.includes('argon') || id.includes('carbon')) score += 55;
+
+  // Prefer stable aliases over dated/preview/experimental builds within same tier
+  if (id.includes('-exp')) score -= 25;
+  if (id.includes('-preview')) score -= 10;
+  if (/-\d{3,4}$/.test(id)) score -= 5;
+
+  return score;
+}
+
 /**
  * Resolves the ordered, deduplicated Gemini model chain from environment variables
  * (`GEMINI_MODEL` -> `GEMINI_FALLBACK_MODEL`) with safe defaults.
  */
 export function resolveModelChain(env: Record<string, string | undefined>): string[] {
-  const primary = env.GEMINI_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
+  const primary = normalizeModelId(env.GEMINI_MODEL) || DEFAULT_PRIMARY_MODEL;
   const rawFallback = env.GEMINI_FALLBACK_MODEL;
   const fallback =
     rawFallback === undefined
       ? DEFAULT_FALLBACK_MODEL
-      : rawFallback.trim();
+      : normalizeModelId(rawFallback);
 
   const chain: string[] = [];
   if (primary) chain.push(primary);
@@ -666,6 +794,88 @@ export function resolveModelChain(env: Record<string, string | undefined>): stri
     chain.push(fallback);
   }
   return chain;
+}
+
+/**
+ * Builds the prioritized candidate model chain combining:
+ * 1) `GEMINI_MODEL` (if set and available when discovery succeeded)
+ * 2) `GEMINI_FALLBACK_MODEL` (if set and available when discovery succeeded)
+ * 3) Ranked available Gemini Flash / Flash-Lite / Pro models from `models.list()`
+ * 4) Safe default fallback candidates (`gemini-3.5-flash-lite` / `gemini-4-hydrogen`)
+ * while filtering out deprecated models and models already marked 404 unavailable.
+ */
+export function buildSmartModelChain(options: BuildSmartModelChainOptions = {}): string[] {
+  const env = options.env ?? process.env;
+  const discoveredRaw = Array.isArray(options.discoveredModels) ? options.discoveredModels : [];
+  const maxCandidates = Math.max(1, options.maxCandidates ?? 8);
+
+  const unavailableSet = new Set<string>();
+  if (options.unavailableModels) {
+    for (const m of options.unavailableModels) {
+      const norm = normalizeModelId(m);
+      if (norm) unavailableSet.add(norm);
+    }
+  }
+
+  // Filter and deduplicate discovered candidates
+  const discoveredById = new Map<string, string>();
+  for (const entry of discoveredRaw) {
+    if (!isCandidateGenerationModel(entry)) continue;
+    const id = normalizeModelId(entry.name);
+    if (!id || unavailableSet.has(id)) continue;
+    if (!discoveredById.has(id)) {
+      discoveredById.set(id, id);
+    }
+  }
+
+  const hasDiscoveredList = discoveredById.size > 0;
+  const rankedDiscovered = Array.from(discoveredById.values()).sort((a, b) => {
+    const diff = scoreDiscoveredGeminiModel(b) - scoreDiscoveredGeminiModel(a);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+
+  const chain: string[] = [];
+  const addCandidate = (rawId: string | undefined, requireInDiscovered = false) => {
+    const id = normalizeModelId(rawId);
+    if (!id || unavailableSet.has(id) || chain.includes(id)) return;
+    if (DEPRECATED_LEGACY_PATTERNS.some((re) => re.test(id))) return;
+    if (EXCLUDED_MODEL_PATTERNS.some((re) => re.test(id))) return;
+    if (requireInDiscovered && hasDiscoveredList && !discoveredById.has(id)) return;
+    chain.push(id);
+  };
+
+  // a) Configured primary model
+  const envPrimary = normalizeModelId(env.GEMINI_MODEL);
+  if (envPrimary) {
+    addCandidate(envPrimary, hasDiscoveredList);
+  }
+
+  // b) Configured fallback model
+  const envFallback = normalizeModelId(env.GEMINI_FALLBACK_MODEL);
+  if (envFallback) {
+    addCandidate(envFallback, hasDiscoveredList);
+  }
+
+  // c) Automatically discovered available Gemini models
+  for (const id of rankedDiscovered) {
+    addCandidate(id, false);
+  }
+
+  // d) Safe defaults when models.list() was unreachable or yielded no candidates
+  if (!hasDiscoveredList) {
+    addCandidate(DEFAULT_PRIMARY_MODEL, false);
+    addCandidate(DEFAULT_FALLBACK_MODEL, false);
+  } else if (chain.length === 0) {
+    // Guaranteed safe fallback if every discovered model was marked unavailable
+    addCandidate(DEFAULT_FALLBACK_MODEL, false);
+  }
+
+  // Final safety net if unavailableSet excluded everything
+  if (chain.length === 0) {
+    chain.push(DEFAULT_FALLBACK_MODEL);
+  }
+
+  return chain.slice(0, maxCandidates);
 }
 
 export interface ClassifiedGeminiError {
@@ -681,15 +891,25 @@ export interface ClassifiedGeminiError {
 }
 
 /**
- * Strips any potential API key patterns or query tokens from error text before logging.
+ * Strips API key patterns, auth headers, query tokens, and any configured server
+ * Gemini API keys from error text before logging or returning messages to clients.
  */
-export function sanitizeErrorMessage(raw: string): string {
-  return String(raw || '')
+export function sanitizeErrorMessage(raw: string, extraSecrets?: string[]): string {
+  let sanitized = String(raw || '')
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
     .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/(x-goog-api-key\s*[:=]\s*)[^\s,"'&]+/gi, '$1[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]');
+
+  const secrets = extraSecrets ?? resolveApiKeys(process.env);
+  for (const secret of secrets) {
+    const trimmed = secret?.trim();
+    if (trimmed && trimmed.length >= 8 && sanitized.includes(trimmed)) {
+      sanitized = sanitized.split(trimmed).join('[REDACTED_KEY]');
+    }
+  }
+
+  return sanitized.replace(/\s+/g, ' ').trim();
 }
 
 /**

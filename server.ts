@@ -3,6 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { createApp } from './server/app.ts';
+import { initializeGeminiModels } from './server/gemini.ts';
+import { sanitizeErrorMessage } from './server/pipeline.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -34,10 +36,15 @@ async function startServer() {
 
   app.listen(PORT, HOST, () => {
     console.log(`Pagiverse server running on http://${HOST}:${PORT}`);
+    void initializeGeminiModels().catch((err) => {
+      const safeMsg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+      console.warn('[Gemini Models] Startup model discovery deferred:', safeMsg);
+    });
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Pagiverse server:', err);
+  const safeMsg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+  console.error('Failed to start Pagiverse server:', safeMsg);
   process.exit(1);
 });
